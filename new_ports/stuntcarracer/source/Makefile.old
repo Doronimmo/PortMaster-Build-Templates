@@ -1,10 +1,15 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+#
+# Part of Stunt Car Racer Remake, licensed under the GNU Lesser General
+# Public License v3 or later. See LICENSE and THIRD-PARTY.md.
 #
 # General Compiler Settings
 #
 
 CC=g++
 #PANDORA=1
-DEBUG=1
+#DEBUG=1
 
 # general compiler settings
 ifeq ($(M32),1)
@@ -69,7 +74,7 @@ endif
 
 ifeq ($(DEBUG),1)
 	FLAGS+= -g
-	CFLAGS+=-O2
+	CFLAGS+=-Og
 else
 	CFLAGS+=-O3 -Winit-self
 	LDFLAGS+=-s

@@ -4,6 +4,15 @@
 *.pch
 *.pdb
 *.ipch
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake-build-*/
+cmake_install.cmake
+compile_commands.json
+build/
+build-*/
+out/
 StuntCarRacer.tlog
 *.suo
 StuntCarRacer.res
@@ -12,6 +21,10 @@ stuntcarracer
 Release/
 Debug/
 StuntCarRacer_2008.VC.db
-
+Makefile
 StuntCarRacer_2008.VC.VC.opendb
 *.user
+.vs/
+.vscode/
+SCRlog.txt
+.gdb_history

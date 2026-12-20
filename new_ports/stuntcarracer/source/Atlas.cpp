@@ -1,3 +1,18 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ */
 #include "dxstdafx.h"
 #include "Atlas.h"
 
@@ -18,7 +33,8 @@ void InitAtlasCoord() {
         42, 42, 42, 362, // eEgines...
         620, 620, 620, 620 ,// eRoad...
         620, 620,           // eRoad Black / White
-        620, 620, 620, 620  // eRoad...2
+        620, 620, 620, 620, // eRoad...2
+        900                 // eChain
     };
     const int y[eLAST] = { 
         0, 0, 0, 0, 0, 0,    //eWheel
@@ -31,7 +47,8 @@ void InitAtlasCoord() {
         592, 784, 976, 123,
         441, 551, 111, 221, 
         1, 331,
-        771, 826, 661, 716
+        771, 826, 661, 716,
+        890
     };
     const int w[eLAST]  = {
         24, 24, 24, 24, 24, 24,
@@ -44,7 +61,8 @@ void InitAtlasCoord() {
         235, 235 ,235, 235,
         400, 400, 400, 400,
         400, 400, 400, 400,
-        400, 400
+        400, 400,
+        16
     };
     const int h[eLAST] = {
         56, 56, 56, 56, 56, 56,
@@ -57,7 +75,8 @@ void InitAtlasCoord() {
         35, 35 ,35, 35,
         98, 98, 98, 98,
         98, 98,
-        48, 48, 48, 48
+        48, 48, 48, 48,
+        128
 
     };
 

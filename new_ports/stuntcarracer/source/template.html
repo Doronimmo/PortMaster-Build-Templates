@@ -1,4 +1,11 @@
 <!doctype html>
+<!--
+  SPDX-License-Identifier: LGPL-3.0-or-later
+  SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+
+  Part of Stunt Car Racer Remake, licensed under the GNU Lesser General
+  Public License v3 or later. See LICENSE and THIRD-PARTY.md.
+-->
 <html lang="en-us">
   <head>
     <meta charset="utf-8">
@@ -16,13 +23,17 @@
         align-items: center;
         justify-content: center;
       }
+      /* SDL measures the canvas while it is temporarily 1x1, so the aspect has
+         to come from the stylesheet rather than from the canvas attributes. */
       .game {
         width: auto;
         height: 100%;
+        aspect-ratio: 800 / 480;
       }
       .portrait{
         width: 100%;
         height: auto;
+        aspect-ratio: 800 / 480;
       }
       .loading {
         position: absolute;
@@ -34,15 +45,25 @@
   </head>
   <body>
     <div class="emscripten">
-      <canvas class="game portrait" oncontextmenu="event.preventDefault()"></canvas>
+      <!-- The SDL Emscripten driver drives the canvas named #canvas. -->
+      <canvas id="canvas" class="game portrait" oncontextmenu="event.preventDefault()"></canvas>
       <div class="loading">Loading...</div>
     </div>
     <script type="text/javascript">
         const $game = document.querySelector('.game');
         const widthToHeight = 800 / 480;
+        let gameStarted = false;
         const resize = () => {
-            if(window.innerWidth / window.innerHeight > widthToHeight === $game.classList.contains('portrait')) {
-            $game.classList.toggle('portrait');
+            const portrait = window.innerWidth / window.innerHeight < widthToHeight;
+            $game.classList.toggle('portrait', portrait);
+            if(!gameStarted)
+                return;
+            if(portrait) {
+                $game.width = window.innerWidth;
+                $game.height = Math.round(window.innerWidth / widthToHeight);
+            } else {
+                $game.height = window.innerHeight;
+                $game.width = Math.round(window.innerHeight * widthToHeight);
             }
         }
         var Module = {
@@ -52,7 +73,16 @@
             printErr() {
             console.error(Array.prototype.slice.call(arguments).join(' '));
             },
-            canvas: $game
+            canvas: $game,
+            onRuntimeInitialized() {
+                gameStarted = true;
+                // Let SDL finish creating its window, then switch to the
+                // actual canvas size so the game renders at full resolution.
+                setTimeout(() => {
+                    resize();
+                    window.dispatchEvent(new Event('resize'));
+                }, 0);
+            }
         };
         window.addEventListener('resize', resize, false);
         resize();

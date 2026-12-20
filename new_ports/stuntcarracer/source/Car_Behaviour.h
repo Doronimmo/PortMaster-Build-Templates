@@ -1,3 +1,18 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ */
 
 #ifndef	_CAR_BEHAVIOUR
 #define	_CAR_BEHAVIOUR
@@ -8,6 +23,13 @@
 #define	CAR_WIDTH	64
 #define	CAR_LENGTH	128
 
+// Wheel rotation speed constants
+#define WHEEL_SPEED_LOW_THRESHOLD   0x800    // Threshold for low speed wheel calculation
+#define WHEEL_SPEED_HIGH_OFFSET     0x3000   // Added to high speed wheel calculation
+#define WHEEL_SPEED_MAX             0xffff   // Maximum wheel rotation speed
+#define WHEEL_SPEED_MAX_CLAMPED     0xff00   // Clamped maximum wheel speed
+#define WHEEL_ANGLE_MASK            0xfffff  // Mask for wheel angle wrapping
+
 // new new controls for Car Behaviour, Player 1
 // must not clash with other KEY definitions
 #define KEY_P1_LEFT		0x00000001l
@@ -17,6 +39,8 @@
 #define KEY_P1_BOOST	0x00000010l
 
 #define	AMIGA_PAL_HZ	(3546895)
+
+#define	MAX_HOLES	(10)		// in the roll cage, from hard knocks
 
 #define	REDUCTION	238		// (238/256)
 #define	INCREASE	276		// (276/256)
@@ -55,6 +79,10 @@ extern void FramesWheelsEngine (IDirectSoundBuffer8 *engineSoundBuffers[]);
 extern void EngineSoundStopped (void);
 
 extern void CalculatePlayersRoadPosition (void);
+
+extern long CraneChainsBottom (void);
+
+extern long CranePrompt (void);
 
 extern void DrawOtherGraphics (void);
 extern void UpdateDamage (void);

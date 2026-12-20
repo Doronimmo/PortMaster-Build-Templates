@@ -1,7 +1,24 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ */
 #ifndef _DX_LINUX_H_
 #define _DX_LINUX_H_
 #ifdef HAVE_GLES
 #include <GLES/gl.h>
+#elif defined(__APPLE__)
+#include <OpenGL/gl.h>
 #else
 #include <GL/gl.h>
 #endif
@@ -361,6 +378,7 @@ typedef struct IDirect3DTexture9 *LPDIRECT3DTEXTURE9, *PDIRECT3DTEXTURE9;
 //
 bool sound_init( void );
 void sound_destroy( void );
+void sound_set_level( long level );	// volume of all sounds, 0 to 10
 //
 // Listener
 //
@@ -878,5 +896,7 @@ void DXUTReset3DEnvironment();
 
 #define ZeroMemory(a, b) memset(a, 0, b)
 #define CopyMemory(a, b, c) memcpy(a, b, c)
+
+#define OutputDebugStringW(A) printf("%S", A)
 
 #endif //_DX_LINUX_H_

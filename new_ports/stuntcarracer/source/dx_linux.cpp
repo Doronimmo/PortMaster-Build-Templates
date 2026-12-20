@@ -1,10 +1,26 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ */
 #ifdef linux
 #include "dx_linux.h"
 // use a light version of stb_image
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
-extern bool wideScreen;
+extern int g_screenWidth;
+extern int g_screenHeight;
 
 const char* BitMapRessourceName(const char* name)
 {
@@ -847,6 +863,7 @@ CDXUTTextHelper::CDXUTTextHelper(TTF_Font* font, GLuint sprite, int size) :
 			SDL_Surface* surf = TTF_RenderText_Blended(font, text, forecol);
 			if(surf) {
 				m_as[i*16+j] = surf->w;
+                                glPixelStorei(GL_UNPACK_ROW_LENGTH, surf->pitch / surf->format->BytesPerPixel);
 				glTexSubImage2D(GL_TEXTURE_2D, 0, j*m_fontsize, i*m_fontsize, surf->w, (surf->h>=m_fontsize)?m_fontsize-1:surf->h, GL_RGBA, GL_UNSIGNED_BYTE, surf->pixels);
 				SDL_FreeSurface(surf);
 			} else {
@@ -931,12 +948,8 @@ IDirect3DDevice9 *DXUTGetD3DDevice()
 static D3DSURFACE_DESC d3dsurface_desc = {0}; 
 const D3DSURFACE_DESC * DXUTGetBackBufferSurfaceDesc()
 {
-	/*int vp[4];
-	glGetIntegerv(GL_VIEWPORT, vp);
-	d3dsurface_desc.Width = vp[2];
-	d3dsurface_desc.Height = vp[3];*/
-	d3dsurface_desc.Width = wideScreen?800:640;
-	d3dsurface_desc.Height = 480;
+	d3dsurface_desc.Width = g_screenWidth;
+	d3dsurface_desc.Height = g_screenHeight;
 	return &d3dsurface_desc;
 }
 

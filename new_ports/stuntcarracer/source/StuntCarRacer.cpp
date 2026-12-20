@@ -7,6 +7,24 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 //--------------------------------------------------------------------------------------
 
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ * The DXUT scaffolding, and the Microsoft copyright notice above this
+ * header, belong to Microsoft and are not relicensed here.
+ */
+
 #include "dxstdafx.h"
 
 #include "resource.h"
@@ -21,6 +39,15 @@
 #include "wavefunctions.h"
 #include "Atlas.h"
 #include "version.h"
+#include "menu.h"
+#include "render/smooth.h"
+#ifdef __APPLE__
+#include "platform/macos/window.h"
+#endif
+#include "platform/gamepad.h"
+#ifndef linux
+#include "XBOXController.h"
+#endif
 
 #ifdef linux
 #include <unistd.h>
@@ -37,11 +64,8 @@
 // Defines, constants, and global variables
 //-----------------------------------------------------------------------------
 
-#ifdef linux
-#define DEFAULT_FRAME_GAP	(6)		// 4 Used to limit frame rate.  Amiga StuntCarRacer uses value of 6 (called MIN.FRAMES)
-#else
-#define DEFAULT_FRAME_GAP	(4)
-#endif
+// Game logic runs every this many 50Hz ticks. Amiga StuntCarRacer uses 6 (called MIN.FRAMES).
+#define DEFAULT_FRAME_GAP	(6)
 
 #define	HEIGHT_ABOVE_ROAD	(100)
 
@@ -66,8 +90,22 @@ IDirect3DTexture9 *g_pAtlas = NULL;
 
 int wideScreen = 0;
 
+// Current drawable size in pixels. On Linux/Emscripten this tracks the actual
+// window (or canvas) size and is updated when the window is resized.
+int g_screenWidth = BASE_WIDTH_WIDESCREEN;
+int g_screenHeight = BASE_HEIGHT;
+
 static long frameGap = DEFAULT_FRAME_GAP;
 static bool bFrameMoved = FALSE;
+
+// Smooth drawing needs SDL2, to find the refresh rate and wait for the screen
+#if defined(USE_SDL2) && !defined(__EMSCRIPTEN__)
+#define SMOOTH_DRAWING
+static bool bSmoothDrawing = FALSE;			// --smooth, or the I key while playing
+static bool bSmoothPicture = FALSE;			// drawing between steps now, so FinishGameTick does the game logic
+static double smoothLabelEndTime = 0.0;		// when to stop showing whether it is on
+#endif
+static bool bReversePressed = FALSE;	// R key pressed (SDL) or chosen from a menu, remembered until the next game step
 
 bool bShowStats = FALSE;
 bool bNewGame = FALSE;
@@ -91,6 +129,8 @@ extern long TrackID;
 extern long boostReserve, boostUnit, StandardBoost, SuperBoost;
 extern long INITIALISE_PLAYER;
 extern bool raceFinished, raceWon;
+extern bool bWreckEndsRace, carWrecked;
+extern bool bCrane;
 extern long lapNumber[];
 
 // League / Super League variable
@@ -268,7 +308,7 @@ static long InitialiseData( void )
 
 	CreateSinCosTable();
 
-	ConvertAmigaTrack(LITTLE_RAMP);
+	ConvertAmigaTrack(GetSetting(SETTING_TRACK) - 1);	// Little Ramp, or the last one raced on
 
 	// Seed the random-number generator with current time so that
 	// the numbers will be different every time we run
@@ -302,15 +342,21 @@ static void FreeData( void )
 /*	Description:	Provide screen width and height											*/
 /*	======================================================================================= */
 
+/*	======================================================================================= */
+/*	Function:		GetScreenDimensions															*/
+/*																									*/
+/*	Description:	Retrieve current screen/backbuffer width and height					*/
+/*																									*/
+/*	Parameters:		screen_width  - Output: current screen width in pixels				*/
+/*					screen_height - Output: current screen height in pixels				*/
+/*	======================================================================================= */
+
 void GetScreenDimensions( long *screen_width,
 						  long *screen_height )
 	{
 #ifdef linux
-	/*const SDL_VideoInfo* info = SDL_GetVideoInfo();
-	*screen_width = info->current_w;
-	*screen_height = info->current_h; */
-	*screen_width = (wideScreen)?800:640;
-	*screen_height = 480;
+	*screen_width = g_screenWidth;
+	*screen_height = g_screenHeight;
 #else
 	const D3DSURFACE_DESC *desc;
 	desc = DXUTGetBackBufferSurfaceDesc();
@@ -458,21 +504,17 @@ static void EnforceConstantFrameRate( long max_frame_rate )
 		last_time_ms = timeGetTime();
 		}
 	else
+	{
+	this_time_ms = timeGetTime();
+	frame_time_ms = this_time_ms - last_time_ms;
+
+	remaining_ms = static_cast<long>(min_frame_time_ms) - static_cast<long>(frame_time_ms);
+	last_time_ms = this_time_ms;	if (remaining_ms > 0)
 		{
-		this_time_ms = timeGetTime();
-		frame_time_ms = this_time_ms - last_time_ms;
-
-		remaining_ms = (long)min_frame_time_ms - (long)frame_time_ms;
-		last_time_ms = this_time_ms;
-
-		if (remaining_ms > 0)
-			{
-			Sleep(remaining_ms);
-			last_time_ms += (DWORD)remaining_ms;
-			}
+		Sleep(remaining_ms);
+		last_time_ms += static_cast<DWORD>(remaining_ms);
 		}
-
-	return;
+	}	return;
 	}
 #endif
 
@@ -488,6 +530,24 @@ ID3DXFont *g_pFont = NULL;         // Font for drawing text
 ID3DXFont *g_pFontLarge = NULL;    // Font for drawing large text
 ID3DXSprite *g_pSprite = NULL;       // Sprite for batching draw text calls
 #endif
+
+/*	======================================================================================= */
+/*	Function:		GetTextScale															*/
+/*																									*/
+/*	Description:	Calculate text scaling factor based on current vs base resolution		*/
+/*					Used to scale font sizes and text positions for different window sizes	*/
+/*																									*/
+/*	Returns:		Scaling factor (1.0 = base resolution, 2.0 = double size, etc.)		*/
+/*	======================================================================================= */
+
+// Helper function to get text scale based on current resolution
+float GetTextScale()
+{
+	long current_width, current_height;
+	GetScreenDimensions(&current_width, &current_height);
+	float base_width = wideScreen ? static_cast<float>(BASE_WIDTH_WIDESCREEN) : static_cast<float>(BASE_WIDTH_STANDARD);
+	return static_cast<float>(current_width) / base_width;
+}
 
 #ifndef linux
 //--------------------------------------------------------------------------------------
@@ -535,12 +595,13 @@ HRESULT CALLBACK OnCreateDevice( IDirect3DDevice9 *pd3dDevice, const D3DSURFACE_
 //    V_RETURN( g_DialogResourceManager.OnCreateDevice( pd3dDevice ) );
 //    V_RETURN( g_SettingsDlg.OnCreateDevice( pd3dDevice ) );
 
-    // Initialize the fonts
-    V_RETURN( D3DXCreateFont( pd3dDevice, 15, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
+    // Initialize the fonts with scaled sizes
+	float textScale = GetTextScale();
+    V_RETURN( D3DXCreateFont( pd3dDevice, static_cast<int>(15 * textScale), 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
                               OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, 
                               L"Arial", &g_pFont ) );
 
-    V_RETURN( D3DXCreateFont( pd3dDevice, 25, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
+    V_RETURN( D3DXCreateFont( pd3dDevice, static_cast<int>(25 * textScale), 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
                               OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, 
                               L"Arial", &g_pFontLarge ) );
 
@@ -559,33 +620,67 @@ HRESULT CALLBACK OnResetDevice( IDirect3DDevice9 *pd3dDevice,
 //    V_RETURN( g_DialogResourceManager.OnResetDevice() );
 //    V_RETURN( g_SettingsDlg.OnResetDevice() );
 
-    if( g_pFont )
-        V_RETURN( g_pFont->OnResetDevice() );
-    if( g_pFontLarge )
-        V_RETURN( g_pFontLarge->OnResetDevice() );
+    // Recreate fonts with proper scaling for new resolution
+	if( g_pFont )
+	{
+		g_pFont->Release();
+		g_pFont = NULL;
+	}
+	if( g_pFontLarge )
+	{
+		g_pFontLarge->Release();
+		g_pFontLarge = NULL;
+	}
+	
+	float textScale = GetTextScale();
+	V_RETURN( D3DXCreateFont( pd3dDevice, static_cast<int>(15 * textScale), 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
+	                          OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, 
+	                          L"Arial", &g_pFont ) );
+	
+	V_RETURN( D3DXCreateFont( pd3dDevice, static_cast<int>(25 * textScale), 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, 
+	                          OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, 
+	                          L"Arial", &g_pFontLarge ) );
 
     // Create a sprite to help batch calls when drawing many lines of text
     V_RETURN( D3DXCreateSprite( pd3dDevice, &g_pSprite ) );
 
 	if (FAILED(D3DXCreateTextureFromResource(pd3dDevice, NULL, L"ATLAS", &g_pAtlas)))
+	{
+		OutputDebugStringW(L"ERROR: Failed to create texture from ATLAS resource\n");
 		return E_FAIL;
+	}
 
 	InitAtlasCoord();
 
-	if (CreatePolygonVertexBuffer(pd3dDevice) != S_OK)
-		return E_FAIL;
-	if (CreateTrackVertexBuffer(pd3dDevice) != S_OK)
-		return E_FAIL;
-	if (CreateShadowVertexBuffer(pd3dDevice) != S_OK)
-		return E_FAIL;
-	if (CreateCarVertexBuffer(pd3dDevice) != S_OK)
-		return E_FAIL;
-	if (CreateCockpitVertexBuffer(pd3dDevice) != S_OK)
-		return E_FAIL;
+	if ((hr = CreatePolygonVertexBuffer(pd3dDevice)) != S_OK)
+	{
+		OutputDebugStringW(L"ERROR: Failed to create polygon vertex buffer\n");
+		return hr;
+	}
+	if ((hr = CreateTrackVertexBuffer(pd3dDevice)) != S_OK)
+	{
+		OutputDebugStringW(L"ERROR: Failed to create track vertex buffer\n");
+		return hr;
+	}
+	if ((hr = CreateShadowVertexBuffer(pd3dDevice)) != S_OK)
+	{
+		OutputDebugStringW(L"ERROR: Failed to create shadow vertex buffer\n");
+		return hr;
+	}
+	if ((hr = CreateCarVertexBuffer(pd3dDevice)) != S_OK)
+	{
+		OutputDebugStringW(L"ERROR: Failed to create car vertex buffer\n");
+		return hr;
+	}
+	if ((hr = CreateCockpitVertexBuffer(pd3dDevice)) != S_OK)
+	{
+		OutputDebugStringW(L"ERROR: Failed to create cockpit vertex buffer\n");
+		return hr;
+	}
 
 	// Set the projection transform (view and world are updated per frame)
     D3DXMATRIX matProj;
-	FLOAT fAspect = pBackBufferSurfaceDesc->Width / (FLOAT)pBackBufferSurfaceDesc->Height;
+	FLOAT fAspect = pBackBufferSurfaceDesc->Width / static_cast<FLOAT>(pBackBufferSurfaceDesc->Height);
     D3DXMatrixPerspectiveFovLH( &matProj, D3DX_PI/4, fAspect, 0.5f, FURTHEST_Z );
     pd3dDevice->SetTransform( D3DTS_PROJECTION, &matProj );
 
@@ -607,15 +702,33 @@ void CreateFonts()
 		exit(1);
 	}
 
+	int smallSize = static_cast<int>(15 * GetTextScale());
+	int largeSize = static_cast<int>(25 * GetTextScale());
+	if (smallSize < 1) smallSize = 1;
+	if (largeSize < 1) largeSize = 1;
+
 	if (g_pFont==NULL)
 	{
-		g_pFont = TTF_OpenFont("DejaVuSans-Bold.ttf", 15);
+		g_pFont = TTF_OpenFont("DejaVuSans-Bold.ttf", smallSize);
 	}
 	if (g_pFontLarge==NULL)
 	{
-		g_pFontLarge = TTF_OpenFont("DejaVuSans-Bold.ttf", 25);
+		g_pFontLarge = TTF_OpenFont("DejaVuSans-Bold.ttf", largeSize);
 	}
 	printf("Font created (%p / %p)\n", g_pFont, g_pFontLarge);
+}
+void CloseFonts()
+{
+	if (g_pFont!=NULL)
+	{
+		TTF_CloseFont(g_pFont);
+		g_pFont = 0;
+	}
+	if (g_pFontLarge!=NULL)
+	{
+		TTF_CloseFont(g_pFontLarge);
+		g_pFontLarge = NULL;
+	}
 }
 void LoadTextures()
 {
@@ -754,7 +867,7 @@ static void CalcTrackPreviewViewpoint( void )
         {
         o = double(camera_x[camera] - target_x);
         a = double(camera_z[camera] - target_z);
-        distance = (long)sqrt((o*o) + (a*a));
+        distance = static_cast<long>(sqrt((o*o) + (a*a)));
 
         if (camera == 0)
             {
@@ -847,9 +960,9 @@ static void SetCarWorldTransform( void )
 D3DXMATRIX matRot, matTemp, matTrans;
 
 	D3DXMatrixIdentity(&matRot);
-	float xa = (((float)player1_x_angle * 2 * D3DX_PI) / 65536.0f);
-	float ya = (((float)player1_y_angle * 2 * D3DX_PI) / 65536.0f);
-	float za = (((float)player1_z_angle * 2 * D3DX_PI) / 65536.0f);
+	float xa = ((static_cast<float>(player1_x_angle) * 2 * D3DX_PI) / 65536.0f);
+	float ya = ((static_cast<float>(player1_y_angle) * 2 * D3DX_PI) / 65536.0f);
+	float za = ((static_cast<float>(player1_z_angle) * 2 * D3DX_PI) / 65536.0f);
 	// Produce and combine the rotation matrices
 	D3DXMatrixRotationZ(&matTemp, za);
 	D3DXMatrixMultiply(&matRot, &matRot, &matTemp);
@@ -859,7 +972,7 @@ D3DXMATRIX matRot, matTemp, matTrans;
 	D3DXMatrixMultiply(&matRot, &matRot, &matTemp);
 	// Produce the translation matrix
 	// Position car slightly higher than wheel height (VCAR_HEIGHT/4) so wheels are fully visible
-	D3DXMatrixTranslation( &matTrans, (float)(player1_x>>LOG_PRECISION), (float)(-player1_y>>LOG_PRECISION)+VCAR_HEIGHT/3, (float)(player1_z>>LOG_PRECISION) );
+	D3DXMatrixTranslation( &matTrans, static_cast<float>(player1_x>>LOG_PRECISION), static_cast<float>(-player1_y>>LOG_PRECISION)+VCAR_HEIGHT/3, static_cast<float>(player1_z>>LOG_PRECISION) );
 	// Combine the rotation and translation matrices to complete the world matrix
 	D3DXMatrixMultiply(&matWorldCar, &matRot, &matTrans);
 }
@@ -882,7 +995,7 @@ D3DXMATRIX matRot, matTemp, matTrans;
 	D3DXMatrixMultiply(&matRot, &matRot, &matTemp);
 	// Produce the translation matrix
 	// Position car at wheel height (VCAR_HEIGHT/4)
-	D3DXMatrixTranslation( &matTrans, (float)(opponent_x>>LOG_PRECISION), (float)(-opponent_y>>LOG_PRECISION)+VCAR_HEIGHT/4, (float)(opponent_z>>LOG_PRECISION) );
+	D3DXMatrixTranslation( &matTrans, static_cast<float>(opponent_x>>LOG_PRECISION), static_cast<float>(-opponent_y>>LOG_PRECISION)+VCAR_HEIGHT/4, static_cast<float>(opponent_z>>LOG_PRECISION) );
 	// Combine the rotation and translation matrices to complete the world matrix
 	D3DXMatrixMultiply(&matWorldOpponentsCar, &matRot, &matTrans);
 }
@@ -905,16 +1018,23 @@ void CALLBACK OnFrameMove( IDirect3DDevice9 *pd3dDevice, double fTime, float fEl
 static D3DXVECTOR3 vUpVec( 0.0f, 1.0f, 0.0f );
 static long frameCount = 0;
 DWORD input = lastInput;	// take copy of user input
+#ifdef USE_SDL2
+	if (!input) input = GamepadInput();	// keys take priority, as in CarControl
+#endif
 D3DXMATRIX matRot, matTemp, matTrans, matView;
 
 #ifndef linux
-// crude 60fps cap method...
+// Crude cap method: keep the game logic at the 50Hz game tick rate, as the
+// SDL builds' paced main loop does. The frame loop still runs at the display
+// rate, but passes without a game tick are skipped.
 static float lastFrame = 0.0f;
-#define FPSMAX (1.0f/60.f)
+#define FPSMAX (1.0f/50.f)
 	lastFrame += fElapsedTime;
 	if (lastFrame < FPSMAX)
 		return;
 	lastFrame -= FPSMAX;
+
+	XInputMenus();
 #endif
 	bFrameMoved = FALSE;
 //	VALUE3 = frameGap;
@@ -962,9 +1082,10 @@ static float lastFrame = 0.0f;
 		StopEngineSound();
 	}
 
-	if ((GameMode == GAME_IN_PROGRESS) && (keyPress == 'R'))
+	if ((GameMode == GAME_IN_PROGRESS) && ((keyPress == 'R') || bReversePressed))
 	{
 		// point car in opposite direction
+		bReversePressed = FALSE;
 		player1_y_angle += _180_DEGREES;
 		player1_y_angle &= (MAX_ANGLE-1);
 		INITIALISE_PLAYER = TRUE;
@@ -1029,9 +1150,9 @@ static float lastFrame = 0.0f;
 		// Set the view transform matrix
 		//
 		// Set the eye point
-		D3DXVECTOR3 vEyePt( (float)viewpoint1_x, (float)(-viewpoint1_y>>LOG_PRECISION), (float)viewpoint1_z );
+		D3DXVECTOR3 vEyePt( static_cast<float>(viewpoint1_x), static_cast<float>(-viewpoint1_y>>LOG_PRECISION), static_cast<float>(viewpoint1_z) );
 		// Set the lookat point
-		D3DXVECTOR3 vLookatPt( (float)target_x, (float)target_y, (float)target_z );
+		D3DXVECTOR3 vLookatPt( static_cast<float>(target_x), static_cast<float>(target_y), static_cast<float>(target_z) );
 		D3DXMatrixLookAtLH( &matView, &vEyePt, &vLookatPt, &vUpVec );
 		pd3dDevice->SetTransform( D3DTS_VIEW, &matView );
 	}
@@ -1072,11 +1193,11 @@ static float lastFrame = 0.0f;
 		// Set the view transform matrix
 		//
 		// Produce the translation matrix
-		D3DXMatrixTranslation( &matTrans, (float)-viewpoint1_x, (float)(viewpoint1_y>>LOG_PRECISION), (float)-viewpoint1_z );
+		D3DXMatrixTranslation( &matTrans, static_cast<float>(-viewpoint1_x), static_cast<float>(viewpoint1_y>>LOG_PRECISION), static_cast<float>(-viewpoint1_z) );
 		D3DXMatrixIdentity(&matRot);
-		float xa = (((float)-viewpoint1_x_angle * 2 * D3DX_PI) / 65536.0f);
-		float ya = (((float)-viewpoint1_y_angle * 2 * D3DX_PI) / 65536.0f);
-		float za = (((float)-viewpoint1_z_angle * 2 * D3DX_PI) / 65536.0f);
+		float xa = ((static_cast<float>(-viewpoint1_x_angle) * 2 * D3DX_PI) / 65536.0f);
+		float ya = ((static_cast<float>(-viewpoint1_y_angle) * 2 * D3DX_PI) / 65536.0f);
+		float za = ((static_cast<float>(-viewpoint1_z_angle) * 2 * D3DX_PI) / 65536.0f);
 		// Produce and combine the rotation matrices
 #ifdef linux
 		D3DXMatrixRotationY(&matTemp, ya + D3DX_PI);
@@ -1108,6 +1229,254 @@ static float lastFrame = 0.0f;
 
 
 /*	======================================================================================= */
+/*	Functions:		SelectTrack, SwitchLeague, ShowTrackMenu, ShowTrackPreview,				*/
+/*					StartRace, RestartRace, PauseRace, ContinueRace, TurnCarRound, QuitGame	*/
+/*																							*/
+/*	Description:	Everything that the menus can do, from a menu row or an old key			*/
+/*	======================================================================================= */
+extern long opponentsID;
+
+bool SelectTrack( long track_number )
+	{
+	if (! ConvertAmigaTrack(track_number))
+		{
+#if defined(DEBUG) || defined(_DEBUG)
+		fprintf(out, "Failed to convert track %d\n", track_number);
+#endif
+		MessageBox(NULL, L"Failed to convert track", L"Error", MB_OK);	//temp
+		return false;
+		}
+
+	if (CreateTrackVertexBuffer(DXUTGetD3DDevice()) != S_OK)
+		{
+#if defined(DEBUG) || defined(_DEBUG)
+		fprintf(out, "Failed to create track vertex buffer %d\n", track_number);
+#endif
+		MessageBox(NULL, L"Failed to create track vertex buffer", L"Error", MB_OK);	//temp
+		return false;
+		}
+
+	return true;
+	}
+
+void SwitchLeague( void )
+	{
+	bSuperLeague = !bSuperLeague;
+	SetSetting(SETTING_SUPER_LEAGUE, bSuperLeague);
+	CreateCarVertexBuffer(DXUTGetD3DDevice());	// recreate car
+	if (TrackID != NO_TRACK) SelectTrack(TrackID);
+	}
+
+static void EndRace( void )
+	{
+	if (GameMode == TRACK_MENU)
+		return;
+
+	GameMode = TRACK_MENU;
+	bPaused = FALSE;
+
+	opponentsID = NO_OPPONENT;
+
+	// reset all animated objects
+	ResetDrawBridge();
+	}
+
+void ShowMainMenu( void )
+	{
+	EndRace();
+	OpenMenuPage(MENU_MAIN);
+	}
+
+void ShowTrackMenu( void )
+	{
+	EndRace();
+	OpenMenuPage(MENU_TRACKS);
+	}
+
+void ShowTrackPreview( void )
+	{
+	if (TrackID == NO_TRACK)
+		return;
+
+	SetSetting(SETTING_TRACK, TrackID + 1);
+
+	bNewGame = TRUE;	// Used here just to reset the opponent's car, which is then shown during the track preview
+	ResetPlayer();		// Also reset player to clear values if there was a previous game (CarBehaviour normally does this, but isn't called for track preview)
+	GameMode = TRACK_PREVIEW;
+	bPlayerPaused = bOpponentPaused = FALSE;
+	}
+
+void StartRace( void )
+	{
+	bNewGame = TRUE;
+	GameMode = GAME_IN_PROGRESS;
+	// initialise game data
+	ResetLapData(OPPONENT);
+	ResetLapData(PLAYER);
+	gameStartTime = DXUTGetTime();
+	gameEndTime = 0;
+	if(bSuperLeague) {
+		boostReserve = SuperBoost;
+		road_cushion_value = 1;
+		engine_power = 320;
+		boost_unit_value = 12;
+		opp_engine_power = 314;
+	} else {
+		boostReserve = StandardBoost;	// SuperBoost for super league
+		road_cushion_value = 0;
+		engine_power = 240;
+		boost_unit_value = 16;
+		opp_engine_power = 236;
+	}
+	boostUnit = 0;
+	bPaused = bPlayerPaused = bOpponentPaused = FALSE;
+	}
+
+// The same as going back to the track menu and starting from there
+void RestartRace( void )
+	{
+	ShowTrackMenu();
+	ShowTrackPreview();
+	StartRace();
+	}
+
+void PauseRace( void )
+	{
+	bPaused = TRUE;
+	}
+
+void ContinueRace( void )
+	{
+	bPaused = FALSE;
+	}
+
+void TurnCarRound( void )
+	{
+	bReversePressed = TRUE;
+	ContinueRace();
+	}
+
+void QuitGame( void )
+	{
+#ifdef linux
+	SDL_Event event;
+	memset( &event, 0, sizeof(event) );
+	event.type = SDL_QUIT;
+	SDL_PushEvent( &event );
+#else
+	PostMessage( DXUTGetHWND(), WM_CLOSE, 0, 0 );
+#endif
+	}
+
+
+/*	======================================================================================= */
+/*	Function:		IsSettingUsed, GetGameSetting, UseSetting, ChangeGameSetting				*/
+/*																							*/
+/*	Description:	Where the game keeps each setting										*/
+/*	======================================================================================= */
+
+bool IsSettingUsed( SettingType setting )
+	{
+#ifndef SMOOTH_DRAWING
+	if (setting == SETTING_SMOOTH) return false;
+#endif
+#ifndef linux
+	if (setting == SETTING_VOLUME) return false;
+#endif
+	return true;
+	}
+
+long GetGameSetting( SettingType setting )
+	{
+	switch (setting)
+		{
+#ifdef SMOOTH_DRAWING
+		case SETTING_SMOOTH:	return bSmoothDrawing;
+#endif
+		case SETTING_WRECK:		return bWreckEndsRace;
+		case SETTING_CRANE:		return bCrane;
+		case SETTING_SCENERY:	return GetSceneryType();
+		default:				return GetSetting(setting);
+		}
+	}
+
+static void UseSetting( SettingType setting, long value )
+	{
+	switch (setting)
+		{
+#ifdef SMOOTH_DRAWING
+		case SETTING_SMOOTH:	bSmoothDrawing = (value != 0); break;
+#endif
+		case SETTING_WRECK:		bWreckEndsRace = (value != 0); break;
+		case SETTING_CRANE:		bCrane = (value != 0); break;
+		case SETTING_SCENERY:	SetSceneryType(value); break;
+#ifdef linux
+		case SETTING_VOLUME:	sound_set_level(value); break;
+#endif
+		case SETTING_SUPER_LEAGUE:	bSuperLeague = (value != 0); break;
+		default:				break;
+		}
+	}
+
+void ChangeGameSetting( SettingType setting, long value )
+	{
+	SetSetting(setting, value);
+	UseSetting(setting, value);
+
+	if ((setting == SETTING_VOLUME) && HitCarSoundBuffer)
+		HitCarSoundBuffer->Play(0, 0, 0);	// to hear the new volume
+	}
+
+// When the game starts. The sound isn't ready yet, so main sets the volume
+static void UseSavedSettings( void )
+	{
+	LoadSettings();
+	for (long i = 0; i < NUM_SETTINGS; i++)
+		if (i != SETTING_VOLUME) UseSetting((SettingType)i, GetSetting((SettingType)i));
+	}
+
+
+/*	======================================================================================= */
+/*	Function:		DrawMenuRows															*/
+/*																							*/
+/*	Description:	Output the rows of the open menu page, with the bar's row in white		*/
+/*	======================================================================================= */
+
+// Text over the picture of a race has a black shadow
+static void DrawMenuText( CDXUTTextHelper &txtHelper, int x, int y, const WCHAR *text, const D3DXCOLOR &colour, int shadow )
+	{
+	if (shadow > 0)
+		{
+		txtHelper.SetForegroundColor( D3DXCOLOR( 0.0f, 0.0f, 0.0f, 1.0f ) );
+		txtHelper.SetInsertionPos( x + shadow, y + shadow );
+		txtHelper.DrawTextLine( text );
+		}
+	txtHelper.SetForegroundColor( colour );
+	txtHelper.SetInsertionPos( x, y );
+	txtHelper.DrawTextLine( text );
+	}
+
+static void DrawMenuRows( CDXUTTextHelper &txtHelper, int x, int y, int lineHeight, int shadow )
+	{
+	const D3DXCOLOR white( 1.0f, 1.0f, 1.0f, 1.0f ), yellow( 1.0f, 1.0f, 0.0f, 1.0f );
+	const long bar = GetMenuBar(), rows = GetMenuRows();
+	const int valueX = x + lineHeight * 15;		// beyond the longest text on the settings page
+	WCHAR text[MAX_MENU_TEXT];
+
+	for (long row = 0; row < rows; row++, y += lineHeight)
+		{
+		GetMenuText( row, text );
+		if (row == bar)
+			DrawMenuText( txtHelper, x, y, L">", white, shadow );
+		DrawMenuText( txtHelper, x + lineHeight, y, text, (row == bar) ? white : yellow, shadow );
+		if (GetMenuValue( row, text ))
+			DrawMenuText( txtHelper, valueX, y, text, (row == bar) ? white : yellow, shadow );
+		}
+	txtHelper.SetForegroundColor( yellow );
+	}
+
+
+/*	======================================================================================= */
 /*	Function:		HandleTrackMenu															*/
 /*																							*/
 /*	Description:	Output track menu text													*/
@@ -1124,62 +1493,52 @@ static float lastFrame = 0.0f;
 
 static void HandleTrackMenu( CDXUTTextHelper &txtHelper )
 	{
-	long i, track_number;
-	UINT firstMenuOption, lastMenuOption;
-	txtHelper.SetInsertionPos( 2+(wideScreen?10:0), 15*8 );
-	txtHelper.DrawTextLine( L"Choose track :-" );
-
-	for (i = 0, firstMenuOption = FIRSTMENU; i < NUM_TRACKS; i++)
-		{
-		txtHelper.DrawFormattedTextLine( L"'%d' -  " STRING, (i+1), GetTrackName(i) );
-		}
-	lastMenuOption = i + FIRSTMENU - 1;
+	const UINT firstMenuOption = FIRSTMENU, lastMenuOption = FIRSTMENU + NUM_TRACKS - 1;
+	float textScale = GetTextScale();
+	const int x = static_cast<int>((2+(wideScreen?10:0)) * textScale);
+	txtHelper.SetInsertionPos( x, static_cast<int>(15*7*textScale) );
+	const MenuPageType page = GetMenuPage();
+	txtHelper.DrawTextLine( (page == MENU_MAIN) ? L"Stunt Car Racer" : (page == MENU_SETTINGS) ? L"Settings :-" : L"Choose track :-" );
+	DrawMenuRows( txtHelper, x, static_cast<int>(15*8*textScale), static_cast<int>(15*textScale), 0 );
 
 	// output instructions
 	const D3DSURFACE_DESC *pd3dsdBackBuffer = DXUTGetBackBufferSurfaceDesc();
-	txtHelper.SetInsertionPos( 2+(wideScreen?10:0), pd3dsdBackBuffer->Height-15*8 );
-	txtHelper.DrawFormattedTextLine( L"Current track - " STRING L".  Press 'S' to select, Escape to quit", (TrackID == NO_TRACK ? L"None" : GetTrackName(TrackID)));
-	txtHelper.DrawTextLine( L"'L' to switch Super League On/Off");
-
-	if (((keyPress >= firstMenuOption) && (keyPress <= lastMenuOption)) || (keyPress == LEAGUEMENU))
+	txtHelper.SetInsertionPos( x, static_cast<int>(pd3dsdBackBuffer->Height-15*8*textScale) );
+	txtHelper.DrawFormattedTextLine( L"Current track - " STRING, (TrackID == NO_TRACK ? L"None" : GetTrackName(TrackID)));
+	if (page == MENU_SETTINGS)
 		{
-		if(keyPress == LEAGUEMENU) {
-			bSuperLeague = !bSuperLeague;
-			track_number = TrackID;
-			CreateCarVertexBuffer(DXUTGetD3DDevice());	// recreate car
-		} else 
-			track_number = keyPress - firstMenuOption;	// start at 0
+		txtHelper.DrawTextLine( L"Up and down to move, left and right to change, Escape to go back" );
 
-		if (! ConvertAmigaTrack(track_number))
-			{
-#if defined(DEBUG) || defined(_DEBUG)
-			fprintf(out, "Failed to convert track %d\n", track_number);
-#endif
-			MessageBox(NULL, L"Failed to convert track", L"Error", MB_OK);	//temp
+		// The keys for tracks are for the other pages. The letters and numbers aren't used here
+		if (((keyPress >= firstMenuOption) && (keyPress <= lastMenuOption)) || (keyPress == LEAGUEMENU) || (keyPress == STARTMENU))
+			keyPress = '\0';
+		return;
+		}
+	if (page == MENU_MAIN)
+		txtHelper.DrawTextLine( L"Arrow keys to move, Enter or Space to choose" );
+	else
+		txtHelper.DrawTextLine( L"Arrow keys to move, Enter or Space to choose, Escape to go back" );
+	txtHelper.DrawTextLine( L"Or '1' to '8', then 'S' to select.  'L' to switch Super League On/Off" );
+
+	if ((keyPress >= firstMenuOption) && (keyPress <= lastMenuOption))
+		{
+		if (! SelectTrack(keyPress - firstMenuOption))	// start at 0
 			return;
-			}
-
-		if (CreateTrackVertexBuffer(DXUTGetD3DDevice()) != S_OK)
-			{
-#if defined(DEBUG) || defined(_DEBUG)
-			fprintf(out, "Failed to create track vertex buffer %d\n", track_number);
-#endif
-			MessageBox(NULL, L"Failed to create track vertex buffer", L"Error", MB_OK);	//temp
-			return;
-			}
-
+		ShowTrackMenu();	// from the main menu
+		keyPress = '\0';
+		}
+	else if (keyPress == LEAGUEMENU)
+		{
+		SwitchLeague();
+		ShowTrackMenu();
 		keyPress = '\0';
 		}
 
 	if ((keyPress == STARTMENU) && (TrackID != NO_TRACK))
 		{
-		bNewGame = TRUE;	// Used here just to reset the opponent's car, which is then shown during the track preview
-		ResetPlayer();		// Also reset player to clear values if there was a previous game (CarBehaviour normally does this, but isn't called for track preview)
-        GameMode = TRACK_PREVIEW;
-		bPlayerPaused = bOpponentPaused = FALSE;
+		ShowTrackPreview();
 		keyPress = '\0';
 		}
-	
 
 	return;
 	}
@@ -1195,45 +1554,27 @@ static void HandleTrackPreview( CDXUTTextHelper &txtHelper )
 	{
 	// output instructions
 	const D3DSURFACE_DESC *pd3dsdBackBuffer = DXUTGetBackBufferSurfaceDesc();
-	txtHelper.SetInsertionPos( 2+(wideScreen?10:0), pd3dsdBackBuffer->Height-15*9 );
+	float textScale = GetTextScale();
+	DrawMenuRows( txtHelper, static_cast<int>((2+(wideScreen?10:0)) * textScale), static_cast<int>(15*8*textScale), static_cast<int>(15*textScale), 0 );
+	txtHelper.SetInsertionPos( static_cast<int>((2+(wideScreen?10:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-15*9*textScale) );
 	txtHelper.DrawFormattedTextLine( L"Selected track - " STRING L".  Press 'S' to start game", (TrackID == NO_TRACK ? L"None" : GetTrackName(TrackID)));
-	txtHelper.DrawTextLine( L"'M' for track menu, Escape to quit");
-	txtHelper.DrawTextLine( L"(Press F4 to change scenery, F9 / F10 to adjust frame rate)" );
+	txtHelper.DrawTextLine( L"'M' or Escape for track menu");
+	txtHelper.DrawTextLine( L"(Press F4 to change scenery, F9 / F10 for game speed)" );
 
-	txtHelper.SetInsertionPos( 2+(wideScreen?10:0), pd3dsdBackBuffer->Height-15*6 );
+	txtHelper.SetInsertionPos( static_cast<int>((2+(wideScreen?10:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-15*6*textScale) );
 	txtHelper.DrawTextLine( L"Keyboard controls during game :-" );
 	#if defined(PANDORA) || defined(PYRA)
 	txtHelper.DrawTextLine( L"  DPad = Steer, (X) = Accelerate, (B) = Brake, (R) = Nitro" );
 	#else
-	txtHelper.DrawTextLine( L"  S = Steer left, D = Steer right, Enter = Accelerate, Space = Brake" );
+	txtHelper.DrawTextLine( L"  Arrow left = Steer left, Arrow right = Steer right" );
+	txtHelper.DrawTextLine( L"  Arrow up = Accelerate, Arrow down = Brake, Space = Boost" );
 	#endif
 	txtHelper.DrawTextLine( L"  R = Point car in opposite direction, P = Pause, O = Unpause" );
-	txtHelper.DrawTextLine( L"  M = Back to track menu, Escape = Quit" );
+	txtHelper.DrawTextLine( L"  M = Back to track menu, Escape = Pause menu" );
 
 	if (keyPress == STARTMENU)
 		{
-		bNewGame = TRUE;
-        GameMode = GAME_IN_PROGRESS;
-		// initialise game data
-		ResetLapData(OPPONENT);
-		ResetLapData(PLAYER);
-		gameStartTime = DXUTGetTime();
-		gameEndTime = 0;
-		if(bSuperLeague) {
-			boostReserve = SuperBoost;
-			road_cushion_value = 1;
-			engine_power = 320;
-			boost_unit_value = 12;
-			opp_engine_power = 314;
-		} else {
-			boostReserve = StandardBoost;	// SuperBoost for super league
-			road_cushion_value = 0;
-			engine_power = 240;
-			boost_unit_value = 16;
-			opp_engine_power = 236;
-		}
-		boostUnit = 0;
-		bPlayerPaused = bOpponentPaused = FALSE;
+		StartRace();
 		keyPress = '\0';
 		}
 
@@ -1246,8 +1587,21 @@ static void HandleTrackPreview( CDXUTTextHelper &txtHelper )
 // efficient text rendering.  Also render text specific to GameMode.
 //--------------------------------------------------------------------------------------
 extern long new_damage;
-extern long opponentsID;
 extern WCHAR *opponentNames[];
+
+// Race finished text is shown for six seconds, then the game ends
+static void CheckRaceEnd( double currentTime )
+{
+	if (!raceFinished || bPaused)
+		return;
+
+	if (gameEndTime == 0.0)
+		gameEndTime = currentTime;
+
+	if ((currentTime - gameEndTime) > 6.0)
+		GameMode = GAME_OVER;
+}
+
 
 void RenderText( double fTime )
 {
@@ -1255,17 +1609,31 @@ void RenderText( double fTime )
     // and then it calls pFont->DrawText( m_pSprite, strMsg, -1, &rc, DT_NOCLIP, m_clr );
     // If NULL is passed in as the sprite object, then it will work fine however the 
     // pFont->DrawText() will not be batched together.  Batching calls will improve perf.
+	float textScale = GetTextScale();
 #ifdef linux
-	static
+	// Cache the text helper so the glyph atlas is not rebuilt every frame, but
+	// recreate it when the window (and therefore font size) changes.
+	static CDXUTTextHelper *pTextHelper = NULL;
+	static TTF_Font *pTextHelperFont = NULL;
+	static int textHelperSize = 0;
+	int helperSize = static_cast<int>(15 * textScale);
+	if(pTextHelper == NULL || pTextHelperFont != g_pFont || textHelperSize != helperSize) {
+		delete pTextHelper;
+		pTextHelper = new CDXUTTextHelper( g_pFont, g_pSprite, helperSize );
+		pTextHelperFont = g_pFont;
+		textHelperSize = helperSize;
+	}
+	CDXUTTextHelper &txtHelper = *pTextHelper;
+#else
+    CDXUTTextHelper txtHelper( g_pFont, g_pSprite, static_cast<int>(15 * textScale) );
 #endif
-    CDXUTTextHelper txtHelper( g_pFont, g_pSprite, 15 );
 
     // Output statistics
     txtHelper.Begin();
 	txtHelper.SetForegroundColor( D3DXCOLOR( 1.0f, 1.0f, 0.0f, 1.0f ) );
 	if (bShowStats)
 	{
-		txtHelper.SetInsertionPos( 2+(wideScreen?10:0), 0 );
+		txtHelper.SetInsertionPos( static_cast<int>((2+(wideScreen?10:0)) * textScale), 0 );
 #ifndef linux
 		txtHelper.DrawTextLine( DXUTGetFrameStats(true) );
 		txtHelper.DrawTextLine( DXUTGetDeviceStats() );
@@ -1300,70 +1668,103 @@ void RenderText( double fTime )
 			// Show car speed, damage and race details
 			const D3DSURFACE_DESC *pd3dsdBackBuffer = DXUTGetBackBufferSurfaceDesc();
 			WCHAR lapText[3] = L"  ";
-			// Output opponent's name for four seconds at race start
-			if (((DXUTGetTime() - gameStartTime) < 4.0) && (opponentsID != NO_OPPONENT))
+			const bool menuOpen = (GetMenuPage() != MENU_NONE);	// its rows are where the messages are
+#ifdef SMOOTH_DRAWING
+			if ((DXUTGetTime() < smoothLabelEndTime) && !menuOpen)
 			{
-				txtHelper.SetInsertionPos( 250+(wideScreen?80:0), pd3dsdBackBuffer->Height-15*20 );
+				txtHelper.SetInsertionPos( static_cast<int>((250+(wideScreen?80:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-15*18*textScale) );
+				txtHelper.DrawTextLine( bSmoothDrawing ? L"Smooth drawing: on" : L"Smooth drawing: off" );
+			}
+#endif
+			// Output opponent's name for four seconds at race start
+			if (((DXUTGetTime() - gameStartTime) < 4.0) && (opponentsID != NO_OPPONENT) && !menuOpen)
+			{
+				txtHelper.SetInsertionPos( static_cast<int>((250+(wideScreen?80:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-15*20*textScale) );
 				txtHelper.DrawFormattedTextLine( L"Opponent: " STRING, opponentNames[opponentsID] );
 			}
-			txtHelper.SetInsertionPos( 2+(wideScreen?80:0), pd3dsdBackBuffer->Height-15*2 );
+			txtHelper.SetInsertionPos( static_cast<int>((2+(wideScreen?80:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-15*2*textScale) );
 			if (lapNumber[PLAYER] > 0)
 				StringCchPrintf( lapText, 3, L"%d", lapNumber[PLAYER] );
 			txtHelper.SetForegroundColor( D3DXCOLOR( 0.0f, 0.0f, 0.0f, 1.0f ) );
-			txtHelper.SetInsertionPos( 75+(wideScreen?80:0), pd3dsdBackBuffer->Height-52 );
-			txtHelper.DrawFormattedTextLine( L"L" STRING L"        B%02d", lapText, boostReserve );
-			if (CalculateOpponentsDistance() >= 0)
-				txtHelper.SetInsertionPos( 72+(wideScreen?80:0), pd3dsdBackBuffer->Height-29 );
-			else
-				txtHelper.SetInsertionPos( 76+(wideScreen?80:0), pd3dsdBackBuffer->Height-29 );
-			txtHelper.DrawFormattedTextLine( L"         %+05d", CalculateOpponentsDistance() );
+			
+			// Position text using base 800x480 coordinates, then scale
+			float base_height = static_cast<float>(BASE_HEIGHT);
+		float scaleY = static_cast<float>(pd3dsdBackBuffer->Height) / base_height;
+		
+#ifdef linux
+		// DejaVu Sans is wider than Arial, which Windows uses, so it has its own positions
+		long opponentsDistance = CalculateOpponentsDistance();
+		txtHelper.SetInsertionPos( static_cast<int>((75+(wideScreen?80:0)) * textScale), static_cast<int>((BASE_HEIGHT - 52.0f) * scaleY) );
+		txtHelper.DrawFormattedTextLine( L"L" STRING L"        B%02d", lapText, boostReserve );
+		// the plus sign is wider than the minus sign
+		txtHelper.SetInsertionPos( static_cast<int>(((opponentsDistance >= 0 ? 69 : 76)+(wideScreen?80:0)) * textScale), static_cast<int>((BASE_HEIGHT - 29.0f) * scaleY) );
+		txtHelper.DrawFormattedTextLine( L"         %+05d", opponentsDistance );
+#else
+		// Boost text - positioned in top dashboard box
+		txtHelper.SetInsertionPos( static_cast<int>((88+(wideScreen?80:0)) * textScale), static_cast<int>((BASE_HEIGHT - 48.0f) * scaleY) );
+		txtHelper.DrawFormattedTextLine( L"L" STRING L"       B%02d", lapText, boostReserve );			// Distance text - positioned in bottom dashboard box
+			txtHelper.SetInsertionPos( static_cast<int>((84+(wideScreen?80:0)) * textScale), static_cast<int>((BASE_HEIGHT - 25.0f) * scaleY) );
+			txtHelper.DrawFormattedTextLine( L"        %+05d", CalculateOpponentsDistance() );
+#endif
 
 			txtHelper.End();
 
-			if (raceFinished)
+			const long cranePrompt = (raceFinished || menuOpen) ? 0 : CranePrompt();
+			if (raceFinished || cranePrompt || menuOpen)
 			{
-				#ifdef linux
-				static
-				#endif
-				CDXUTTextHelper txtHelperLarge( g_pFontLarge, g_pSprite, 25 );
+#ifdef linux
+				static CDXUTTextHelper *pTextHelperLarge = NULL;
+				static TTF_Font *pTextHelperLargeFont = NULL;
+				static int textHelperLargeSize = 0;
+				int helperLargeSize = static_cast<int>(25 * textScale);
+				if(pTextHelperLarge == NULL || pTextHelperLargeFont != g_pFontLarge || textHelperLargeSize != helperLargeSize) {
+					delete pTextHelperLarge;
+					pTextHelperLarge = new CDXUTTextHelper( g_pFontLarge, g_pSprite, helperLargeSize );
+					pTextHelperLargeFont = g_pFontLarge;
+					textHelperLargeSize = helperLargeSize;
+				}
+				CDXUTTextHelper &txtHelperLarge = *pTextHelperLarge;
+#else
+				CDXUTTextHelper txtHelperLarge( g_pFontLarge, g_pSprite, static_cast<int>(25 * textScale) );
+#endif
 
 				txtHelperLarge.Begin();
 
 				double currentTime = DXUTGetTime(), diffTime;
-				if (gameEndTime == 0.0)
-					gameEndTime = currentTime;
-
-				// Show race finished text for six seconds, then end the game
-				diffTime = currentTime - gameEndTime;
-				if (diffTime > 6.0)
-				{
-					GameMode = GAME_OVER;
-				}
-
-				if (GameMode == GAME_OVER)
-				{
-#ifdef 	linux
-					txtHelperLarge.SetInsertionPos( 250+(wideScreen?80:0), pd3dsdBackBuffer->Height-25*13 );
-					txtHelperLarge.DrawTextLine( L"GAME OVER" );
-					txtHelperLarge.SetInsertionPos( 132+(wideScreen?80:0), pd3dsdBackBuffer->Height-25*11 );
-					txtHelperLarge.DrawTextLine( L"Press 'M' for track menu" );
-#else
-					txtHelperLarge.SetInsertionPos( 124+(wideScreen?80:0), pd3dsdBackBuffer->Height-25*12 );
-					txtHelperLarge.DrawTextLine( L"GAME OVER: Press 'M' for track menu" );
+#ifdef SMOOTH_DRAWING
+				if (!bSmoothPicture)
 #endif
+					CheckRaceEnd( currentTime );
+				diffTime = currentTime - gameEndTime;
+
+				if (cranePrompt)
+				{
+					txtHelperLarge.SetInsertionPos( static_cast<int>((236+(wideScreen?80:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-25*12*textScale) );
+					txtHelperLarge.SetForegroundColor( D3DXCOLOR( 1.0f, 1.0f, 1.0f, 1.0f ) );
+					txtHelperLarge.DrawTextLine( (cranePrompt == 1) ? L"DROP START" : L"PRESS BOOST" );
+				}
+				else if (GetMenuPage() != MENU_NONE)	// paused, or CheckRaceEnd has just ended the game
+				{
+					const int x = static_cast<int>((215+(wideScreen?80:0)) * textScale), lineHeight = static_cast<int>(25*textScale);
+					const int shadow = static_cast<int>(textScale + 0.5f);
+					DrawMenuText( txtHelperLarge, x + lineHeight, static_cast<int>(pd3dsdBackBuffer->Height-25*14*textScale), (GameMode == GAME_OVER) ? L"GAME OVER" : L"PAUSED",
+								  D3DXCOLOR( 1.0f, 1.0f, 1.0f, 1.0f ), shadow );
+					DrawMenuRows( txtHelperLarge, x, static_cast<int>(pd3dsdBackBuffer->Height-25*12.5f*textScale), lineHeight, shadow );
 				}
 				else
 				{
-					long intTime = (long)diffTime;
+					long intTime = static_cast<long>(diffTime);
 					// Text flashes white/black, changing every half second
 					if ((diffTime - (double)intTime) < 0.5)
 						txtHelperLarge.SetForegroundColor( D3DXCOLOR( 1.0f, 1.0f, 1.0f, 1.0f ) );
 					else
 						txtHelperLarge.SetForegroundColor( D3DXCOLOR( 0.0f, 0.0f, 0.0f, 1.0f ) );
 
-					txtHelperLarge.SetInsertionPos( 250+(wideScreen?80:0), pd3dsdBackBuffer->Height-25*12 );
+					txtHelperLarge.SetInsertionPos( static_cast<int>((250+(wideScreen?80:0)) * textScale), static_cast<int>(pd3dsdBackBuffer->Height-25*12*textScale) );
 
-					if (raceWon)
+					if (carWrecked)
+						txtHelperLarge.DrawTextLine( L"WRECKED" );
+					else if (raceWon)
 						txtHelperLarge.DrawTextLine( L"RACE WON" );
 					else
 						txtHelperLarge.DrawTextLine( L"RACE LOST" );
@@ -1471,6 +1872,136 @@ D3DLIGHT9 light;
 
 
 //--------------------------------------------------------------------------------------
+// Smooth drawing between physics steps (see render/smooth.h)
+//--------------------------------------------------------------------------------------
+#ifdef SMOOTH_DRAWING
+extern long GetShadowVertices( D3DXVECTOR3 *vertices );
+extern void RemoveShadowTriangles( void );
+extern void StoreShadowTriangle( D3DXVECTOR3 v1, D3DXVECTOR3 v2, D3DXVECTOR3 v3, long other_colour );
+
+extern bool bMoveFlames;
+
+static bool smoothDrawing = FALSE;			// the game's own values below need to be put back
+static SmoothScene smoothGameScene;
+static D3DXMATRIX matSmoothView, matSmoothCar, matSmoothOpponentsCar;
+static long smooth_y, smooth_x_angle, smooth_y_angle, smooth_z_angle;
+
+static SmoothObject GetSmoothObject( double x, double y, double z, double x_angle, double y_angle, double z_angle )
+{
+	SmoothObject object = { x, y, z, x_angle, y_angle, z_angle };
+	return object;
+}
+
+static void SetShadow( const SmoothScene *scene )
+{
+	RemoveShadowTriangles();
+	for (long i = 0; i+2 < scene->numShadowVertices; i += 3)
+		StoreShadowTriangle( scene->shadow[i], scene->shadow[i+1], scene->shadow[i+2], 0 );
+}
+
+static long smoothTicks = 0;				// game ticks since the last physics step
+static double smoothFraction = 1.0;			// how far to draw from the previous step to the latest one
+
+// Store the scene if the physics has just run. Call after every OnFrameMove, even if no picture is drawn
+static void SmoothTick( void )
+{
+static bool cut = FALSE;
+const double units = 1 << LOG_PRECISION, radians = (2 * D3DX_PI) / 65536.0;
+
+	if ((GameMode != GAME_IN_PROGRESS) && (GameMode != GAME_OVER))
+	{
+		SmoothReset();
+		return;
+	}
+
+	if (bFrameMoved)
+	{
+		// viewpoint1_x and viewpoint1_z are already in drawing units
+		SmoothScene scene;
+		scene.camera = GetSmoothObject( viewpoint1_x, -viewpoint1_y/units, viewpoint1_z,
+										viewpoint1_x_angle*radians, viewpoint1_y_angle*radians, viewpoint1_z_angle*radians );
+		scene.player = GetSmoothObject( player1_x/units, -player1_y/units + VCAR_HEIGHT/3, player1_z/units,
+										player1_x_angle*radians, player1_y_angle*radians, player1_z_angle*radians );
+		scene.opponent = GetSmoothObject( opponent_x/units, -opponent_y/units + VCAR_HEIGHT/4, opponent_z/units,
+										  opponent_x_angle, opponent_y_angle, opponent_z_angle );
+		scene.numShadowVertices = GetShadowVertices( scene.shadow );
+		SmoothStep( &scene, cut );
+		smoothGameScene = scene;
+		smoothTicks = 0;
+		cut = FALSE;
+	}
+	else if (!bPaused)
+		++smoothTicks;
+
+	if (INITIALISE_PLAYER || bNewGame)
+		cut = TRUE;		// the next step will put the car somewhere else
+}
+
+static void BeginSmoothDrawing( IDirect3DDevice9 *pd3dDevice )
+{
+const double units = 1 << LOG_PRECISION, radians = (2 * D3DX_PI) / 65536.0;
+SmoothScene scene;
+
+	if (!bSmoothPicture || !SmoothGetScene( &scene, smoothFraction ))
+		return;
+
+	// Keep the game's own values, for EndSmoothDrawing to put back
+	smoothDrawing = TRUE;
+	pd3dDevice->GetTransform( D3DTS_VIEW, &matSmoothView );
+	matSmoothCar = matWorldCar;
+	matSmoothOpponentsCar = matWorldOpponentsCar;
+	smooth_y = viewpoint1_y;
+	smooth_x_angle = viewpoint1_x_angle;
+	smooth_y_angle = viewpoint1_y_angle;
+	smooth_z_angle = viewpoint1_z_angle;
+
+	D3DXMATRIX matView;
+	SmoothViewMatrix( &matView, &scene.camera );
+	pd3dDevice->SetTransform( D3DTS_VIEW, &matView );
+	SmoothCarMatrix( &matWorldCar, &scene.player );
+	SmoothCarMatrix( &matWorldOpponentsCar, &scene.opponent );
+	SetShadow( &scene );
+
+	// for DrawBackdrop
+	viewpoint1_y = lround( -scene.camera.y * units );
+	viewpoint1_x_angle = lround( scene.camera.x_angle / radians ) & (MAX_ANGLE-1);
+	viewpoint1_y_angle = lround( scene.camera.y_angle / radians ) & (MAX_ANGLE-1);
+	viewpoint1_z_angle = lround( scene.camera.z_angle / radians ) & (MAX_ANGLE-1);
+}
+
+static void EndSmoothDrawing( IDirect3DDevice9 *pd3dDevice )
+{
+	if (!smoothDrawing)
+		return;
+
+	smoothDrawing = FALSE;
+	pd3dDevice->SetTransform( D3DTS_VIEW, &matSmoothView );
+	matWorldCar = matSmoothCar;
+	matWorldOpponentsCar = matSmoothOpponentsCar;
+	SetShadow( &smoothGameScene );
+	viewpoint1_y = smooth_y;
+	viewpoint1_x_angle = smooth_x_angle;
+	viewpoint1_y_angle = smooth_y_angle;
+	viewpoint1_z_angle = smooth_z_angle;
+}
+
+// Game logic that is otherwise done while drawing. It must run exactly once per game tick:
+// the dust sound, for one, uses the same random numbers as the opponent.
+static void FinishGameTick( double fTime )
+{
+	if (GameMode == GAME_IN_PROGRESS)
+	{
+		DrawOtherGraphics();
+		if (bFrameMoved) UpdateDamage();
+		UpdateLapData();
+	}
+	CheckRaceEnd( fTime );
+	bMoveFlames = TRUE;
+}
+#endif
+
+
+//--------------------------------------------------------------------------------------
 // Render the scene 
 //--------------------------------------------------------------------------------------
 
@@ -1490,6 +2021,10 @@ HRESULT hr;
 		// Disable Z buffer and polygon culling, ready for DrawBackdrop()
 		pd3dDevice->SetRenderState( D3DRS_ZENABLE, FALSE );
 		pd3dDevice->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE );
+
+#ifdef SMOOTH_DRAWING
+		BeginSmoothDrawing(pd3dDevice);
+#endif
 
 		// Draw Backdrop
 		DrawBackdrop(viewpoint1_y, viewpoint1_x_angle, viewpoint1_y_angle, viewpoint1_z_angle);
@@ -1531,7 +2066,13 @@ HRESULT hr;
 				break;
 			}
 
+#ifdef SMOOTH_DRAWING
+		EndSmoothDrawing(pd3dDevice);
+
+		if ((GameMode == GAME_IN_PROGRESS) && !bSmoothPicture)
+#else
 		if (GameMode == GAME_IN_PROGRESS)
+#endif
 		{
 			DrawOtherGraphics();
 
@@ -1556,7 +2097,54 @@ HRESULT hr;
 LRESULT CALLBACK MsgProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, 
                           bool *pbNoFurtherProcessing, void *pUserContext )
 {
-    return 0;
+	// Escape is a menu key (see KeyboardProc), but DXUT would quit
+	if ((uMsg == WM_KEYDOWN) && (wParam == VK_ESCAPE))
+	{
+		*pbNoFurtherProcessing = true;
+		return 0;
+	}
+
+	// No key releases arrive while another window has the keyboard
+	if (uMsg == WM_KILLFOCUS)
+		MenuKeysReleased();
+
+	// Handle window resizing to preserve aspect ratio
+	if (uMsg == WM_SIZING)
+	{
+		RECT* pRect = (RECT*)lParam;
+		int width = pRect->right - pRect->left;
+		int height = pRect->bottom - pRect->top;
+		
+		// Preserve aspect ratio based on wideScreen setting
+		// wideScreen=1 means 16:10 (800:480), wideScreen=0 would be 4:3
+		float targetAspect = wideScreen ? (800.0f / 480.0f) : (4.0f / 3.0f);
+		float currentAspect = static_cast<float>(width) / static_cast<float>(height);
+		
+		// Adjust based on which edge is being dragged
+		if (currentAspect > targetAspect)
+		{
+			// Too wide, adjust width
+			int newWidth = static_cast<int>(height * targetAspect);
+			if (wParam == WMSZ_LEFT || wParam == WMSZ_TOPLEFT || wParam == WMSZ_BOTTOMLEFT)
+				pRect->left = pRect->right - newWidth;
+			else
+				pRect->right = pRect->left + newWidth;
+		}
+		else if (currentAspect < targetAspect)
+		{
+			// Too tall, adjust height
+			int newHeight = static_cast<int>(width / targetAspect);
+			if (wParam == WMSZ_TOP || wParam == WMSZ_TOPLEFT || wParam == WMSZ_TOPRIGHT)
+				pRect->top = pRect->bottom - newHeight;
+			else
+				pRect->bottom = pRect->top + newHeight;
+		}
+		
+		*pbNoFurtherProcessing = true;
+		return 0;
+	}
+	
+	return 0;
 }
 
 //--------------------------------------------------------------------------------------
@@ -1585,6 +2173,7 @@ void CALLBACK KeyboardProc( UINT nChar, bool bKeyDown, bool bAltDown, void *pUse
 
         case VK_F4:
             NextSceneryType();
+            SetSetting(SETTING_SCENERY, GetSceneryType());
             break;
 
         case VK_F5:
@@ -1613,15 +2202,7 @@ void CALLBACK KeyboardProc( UINT nChar, bool bKeyDown, bool bAltDown, void *pUse
             break;
 #endif
 		case 'M':
-			if (GameMode != TRACK_MENU)
-			{
-				GameMode = TRACK_MENU;
-
-				opponentsID = NO_OPPONENT;
-
-				// reset all animated objects
-				ResetDrawBridge();
-			}
+			ShowTrackMenu();
             break;
 
 		case 'O':
@@ -1638,23 +2219,37 @@ void CALLBACK KeyboardProc( UINT nChar, bool bKeyDown, bool bAltDown, void *pUse
 
 		// controls for Car Behaviour, Player 1
         case VK_LEFT:
+            MenuKeyDown( nChar, MENU_LEFT );
             lastInput |= KEY_P1_LEFT;
             break;
 
         case VK_RIGHT:
+            MenuKeyDown( nChar, MENU_RIGHT );
             lastInput |= KEY_P1_RIGHT;
             break;
 
         case VK_SPACE:
-            lastInput |= KEY_P1_BOOST;
+            // no boost until it is pressed again, if it was for a menu
+            if (! MenuKeyDown( nChar, MENU_CHOOSE ))
+                lastInput |= KEY_P1_BOOST;
             break;
 
 		case VK_DOWN:
+            MenuKeyDown( nChar, MENU_DOWN );
             lastInput |= KEY_P1_BRAKE;
             break;
 
         case VK_UP:
+            MenuKeyDown( nChar, MENU_UP );
             lastInput |= KEY_P1_ACCEL;
+            break;
+
+		case VK_RETURN:
+			if (! bAltDown) MenuKeyDown( nChar, MENU_CHOOSE );
+            break;
+
+		case VK_ESCAPE:
+			MenuKeyDown( nChar, MENU_BACK );
             break;
         }
 
@@ -1673,6 +2268,7 @@ void CALLBACK KeyboardProc( UINT nChar, bool bKeyDown, bool bAltDown, void *pUse
 	else
 	{
 		keyPress = '\0';
+		MenuKeyUp( nChar );
         switch( nChar )
         {
 		// controls for Car Behaviour, Player 1
@@ -1765,6 +2361,7 @@ INT WINAPI WinMain( HINSTANCE, HINSTANCE, LPSTR, int )
     DXUTSetCallbackFrameMove( OnFrameMove );
    
     // Perform any application-level initialization here
+	UseSavedSettings();
 	if (!InitialiseData())
 	    return DXUTGetExitCode();
 
@@ -1772,7 +2369,18 @@ INT WINAPI WinMain( HINSTANCE, HINSTANCE, LPSTR, int )
     DXUTInit( true, true, true, false ); // Parse the command line, handle the default hotkeys, show msgboxes, don't handle Alt-Enter
     DXUTSetCursorSettings( true, true ); // Show the cursor and clip it when in full screen
     DXUTCreateWindow( maintitle );
-    DXUTCreateDevice( D3DADAPTER_DEFAULT, true, 800, 480, IsDeviceAcceptable, ModifyDeviceSettings );
+	
+	// Get screen resolution and set initial window size to roughly half
+	int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+	int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+	int initialWidth = screenWidth / 2;
+	int initialHeight = screenHeight / 2;
+	// Maintain 16:10 aspect ratio
+	if (initialWidth * 10 != initialHeight * 16) {
+		initialHeight = (initialWidth * 10) / 16;
+	}
+	
+    DXUTCreateDevice( D3DADAPTER_DEFAULT, true, initialWidth, initialHeight, IsDeviceAcceptable, ModifyDeviceSettings );
 	wideScreen = 1;
 
 //	DXUTSetConstantFrameTime( true, 0.033f );	// Doesn't seem to work
@@ -1797,12 +2405,43 @@ INT WINAPI WinMain( HINSTANCE, HINSTANCE, LPSTR, int )
 
 #else
 
+static void OnWindowResized( int width, int height );
+#ifdef USE_SDL2
+static void ConstrainWindowAspect( int *width, int *height );
+#endif
+
+IDirect3DDevice9 pd3dDevice;
+#ifdef USE_SDL2
+SDL_Window *window = NULL;
+#endif
+
+#ifdef __APPLE__
+static void ToggleFullscreen()
+{
+	bool fullscreen = (SDL_GetWindowFlags( window ) & SDL_WINDOW_FULLSCREEN) != 0;
+	// the resize event that follows updates the viewport and fonts
+	if( SDL_SetWindowFullscreen( window, fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP ) == 0 )
+		SDL_ShowCursor( fullscreen ? SDL_ENABLE : SDL_DISABLE );
+}
+#endif
+
 bool process_events()
 {
     SDL_Event event;
     while( SDL_PollEvent( &event ) ) {
+#ifdef USE_SDL2
+        GamepadEvent( event, GameMode, bPaused );
+#endif
         switch( event.type ) {
         case SDL_KEYDOWN:
+#ifdef __APPLE__
+			// Cmd+key is a shortcut, never a game key
+			if( event.key.keysym.mod & KMOD_GUI ) {
+				if( event.key.keysym.sym == SDLK_RETURN && !event.key.repeat )
+					ToggleFullscreen();
+				break;
+			}
+#endif
 			keyPress = event.key.keysym.sym;
 			// some special cases for French keyboards
 			if((event.key.keysym.mod & KMOD_SHIFT) == 0)
@@ -1832,6 +2471,7 @@ bool process_events()
 
 				case SDLK_F4:
 					NextSceneryType();
+					SetSetting(SETTING_SCENERY, GetSceneryType());
 					break;
 
 				case SDLK_F5:
@@ -1860,15 +2500,21 @@ bool process_events()
 					break;
 #endif
 				case SDLK_m:
-					if (GameMode != TRACK_MENU)
-					{
-						GameMode = TRACK_MENU;
+					ShowTrackMenu();
+					break;
 
-						opponentsID = NO_OPPONENT;
+#ifdef SMOOTH_DRAWING
+				case SDLK_i:
+					ChangeGameSetting(SETTING_SMOOTH, !bSmoothDrawing);
+					smoothLabelEndTime = DXUTGetTime() + 2.0;
+					break;
+#endif
 
-						// reset all animated objects
-						ResetDrawBridge();
-					}
+				case SDLK_r:
+#ifdef USE_SDL2
+					if (event.key.repeat) break;	// turn once only while the key is held
+#endif
+					if (GameMode == GAME_IN_PROGRESS) bReversePressed = TRUE;
 					break;
 
 				case SDLK_o:
@@ -1885,45 +2531,80 @@ bool process_events()
 
 				// controls for Car Behaviour, Player 1
 				case SDLK_LEFT:
+					MenuKeyDown( keyPress, MENU_LEFT );
 					lastInput |= KEY_P1_LEFT;
 					break;
 
 				case SDLK_RIGHT:
+					MenuKeyDown( keyPress, MENU_RIGHT );
 					lastInput |= KEY_P1_RIGHT;
 					break;
 
 #if defined(PANDORA) || defined(PYRA)
 				case SDLK_RCTRL:
-#else
-				case SDLK_SPACE:
-				case SDLK_RSHIFT:
-				case SDLK_LSHIFT:
-#endif
 					lastInput |= KEY_P1_BOOST;
 					break;
 
-#if defined(PANDORA) || defined(PYRA)
-				case SDLK_END:
-#else
+				case SDLK_SPACE:
+					MenuKeyDown( keyPress, MENU_CHOOSE );
+					break;
+
+				// the arrow keys are only for steering and the menus
+				case SDLK_UP:
+					MenuKeyDown( keyPress, MENU_UP );
+					break;
+
 				case SDLK_DOWN:
-#endif
+					MenuKeyDown( keyPress, MENU_DOWN );
+					break;
+
+				case SDLK_END:
+                                        if (MenuKeyDown( keyPress, MENU_BACK ))
+                                                break;
 					lastInput |= KEY_P1_BRAKE;
 					break;
 
-#if defined(PANDORA) || defined(PYRA)
 				case SDLK_PAGEDOWN:
-#else
-				case SDLK_UP:
-#endif
+					if (MenuKeyDown( keyPress, MENU_CHOOSE ))
+						break;
 					lastInput |= KEY_P1_ACCEL;
+					break;
+#else
+				case SDLK_SPACE:
+					// no boost until it is pressed again, if it was for a menu
+					if (MenuKeyDown( keyPress, MENU_CHOOSE ))
+						break;
+					// fall through
+				case SDLK_RSHIFT:
+				case SDLK_LSHIFT:
+					lastInput |= KEY_P1_BOOST;
+					break;
+
+				case SDLK_DOWN:
+					MenuKeyDown( keyPress, MENU_DOWN );
+					lastInput |= KEY_P1_BRAKE;
+					break;
+
+				case SDLK_UP:
+					MenuKeyDown( keyPress, MENU_UP );
+					lastInput |= KEY_P1_ACCEL;
+					break;
+#endif
+
+				case SDLK_RETURN:
+				case SDLK_KP_ENTER:
+					if ((event.key.keysym.mod & KMOD_ALT) == 0)
+						MenuKeyDown( keyPress, MENU_CHOOSE );
 					break;
 
 				case SDLK_ESCAPE:
-					return false;
+					MenuKeyDown( keyPress, MENU_BACK );
+					break;
 				}
             break;
         case SDL_KEYUP:
 			keyPress = 0;
+			MenuKeyUp( event.key.keysym.sym );
             switch( event.key.keysym.sym ) {
 				// controls for Car Behaviour, Player 1
 				case SDLK_LEFT:
@@ -1961,6 +2642,20 @@ bool process_events()
 					break;
 				}
 			break;
+#ifdef USE_SDL2
+        case SDL_WINDOWEVENT:
+            if( event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                event.window.event == SDL_WINDOWEVENT_RESIZED )
+            {
+                int width = event.window.data1;
+                int height = event.window.data2;
+                ConstrainWindowAspect( &width, &height );
+                int drawable_width, drawable_height;
+                SDL_GL_GetDrawableSize( window, &drawable_width, &drawable_height );
+                OnWindowResized( drawable_width, drawable_height );
+            }
+            break;
+#endif
         case SDL_QUIT:
             return false;
         }
@@ -1968,10 +2663,103 @@ bool process_events()
 	return true;
 }
 
-IDirect3DDevice9 pd3dDevice;
 #ifdef USE_SDL2
-SDL_Window *window = NULL;
+// Keep the same aspect ratio as the Windows build while the user drags the
+// window borders. SDL2 has no WM_SIZING equivalent, so resize the window when
+// a size change would break the ratio.
+static void ConstrainWindowAspect( int *width, int *height )
+{
+	if( *width <= 0 || *height <= 0 )
+		return;
+
+	if( SDL_GetWindowFlags( window ) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP) )
+		return;
+
+#ifdef __APPLE__
+	// Resizing the window here would fight with macOS while it zooms the window.
+	// Set on every resize, because SDL clears it when leaving full screen.
+	SetWindowAspect( window, wideScreen ? 800.0f : 4.0f, wideScreen ? 480.0f : 3.0f );
+	return;
 #endif
+
+	float targetAspect = wideScreen ? (800.0f / 480.0f) : (4.0f / 3.0f);
+	float currentAspect = static_cast<float>(*width) / static_cast<float>(*height);
+
+	if( currentAspect > targetAspect )
+	{
+		int newWidth = static_cast<int>(*height * targetAspect + 0.5f);
+		if( newWidth < 1 ) newWidth = 1;
+		if( abs( newWidth - *width ) > 1 )
+		{
+			SDL_SetWindowSize( window, newWidth, *height );
+			*width = newWidth;
+		}
+	}
+	else if( currentAspect < targetAspect )
+	{
+		int newHeight = static_cast<int>(*width / targetAspect + 0.5f);
+		if( newHeight < 1 ) newHeight = 1;
+		if( abs( newHeight - *height ) > 1 )
+		{
+			SDL_SetWindowSize( window, *width, newHeight );
+			*height = newHeight;
+		}
+	}
+}
+#endif
+
+// Apply a new drawable size to the OpenGL viewport, 2D coordinate system and
+// 3D projection. This mirrors what OnResetDevice() does on Windows when the
+// Direct3D back buffer is resized.
+static void ApplyScreenSize( int width, int height )
+{
+	if( width < 1 ) width = 1;
+	if( height < 1 ) height = 1;
+
+	int left = 0, bottom = 0;
+#ifdef __APPLE__
+	if( SDL_GetWindowFlags( window ) & SDL_WINDOW_FULLSCREEN )
+	{
+		// Keep the window's aspect ratio in full screen, with black bars
+		float aspect = wideScreen ? (800.0f / 480.0f) : (4.0f / 3.0f);
+		int fullWidth = width, fullHeight = height;
+		if( width > height * aspect )
+			width = static_cast<int>(height * aspect + 0.5f);
+		else
+			height = static_cast<int>(width / aspect + 0.5f);
+		left = (fullWidth - width) / 2;
+		bottom = (fullHeight - height) / 2;
+	}
+#endif
+
+	g_screenWidth = width;
+	g_screenHeight = height;
+
+	glViewport( left, bottom, width, height );
+	glMatrixMode( GL_PROJECTION );
+	glLoadIdentity();
+	glOrtho( 0, width, height, 0, 0, FURTHEST_Z );
+	glMatrixMode( GL_MODELVIEW );
+	glLoadIdentity();
+
+	D3DXMATRIX matProj;
+	FLOAT fAspect = static_cast<FLOAT>(width) / static_cast<FLOAT>(height);
+	D3DXMatrixPerspectiveFovLH( &matProj, D3DX_PI/4, fAspect, 0.5f, FURTHEST_Z );
+	pd3dDevice.SetTransform( D3DTS_PROJECTION, &matProj );
+}
+
+static void OnWindowResized( int width, int height )
+{
+	if( width < 1 || height < 1 )
+		return;
+
+	ApplyScreenSize( width, height );
+
+	// Fonts are rendered at a fixed pixel size on Linux, so recreate them to
+	// match the new text scale (equivalent to OnResetDevice on Windows).
+	CloseFonts();
+	CreateFonts();
+}
 
 #ifdef __EMSCRIPTEN__
 extern "C"
@@ -2001,6 +2789,117 @@ void em_main_loop()
 #endif
 
 int GL_MSAA = 0;
+#ifdef SMOOTH_DRAWING
+//--------------------------------------------------------------------------------------
+// Main loop passes for smooth drawing: one picture per screen refresh, with the game
+// ticks run when they are due. Menus and the track preview use the normal loop.
+//--------------------------------------------------------------------------------------
+static bool bSmoothPasses = FALSE;
+static int normalSwapInterval = 0;
+
+static bool SmoothDrawingWanted( void )
+{
+	return bSmoothDrawing && ((GameMode == GAME_IN_PROGRESS) || (GameMode == GAME_OVER));
+}
+
+// Milliseconds between screen refreshes
+static double GetRefreshPeriod( void )
+{
+	SDL_DisplayMode mode;
+	int display = SDL_GetWindowDisplayIndex( window );
+
+	if ((display >= 0) && (SDL_GetCurrentDisplayMode( display, &mode ) == 0) && (mode.refresh_rate > 0))
+		return 1000.0 / mode.refresh_rate;
+	return 1000.0 / 60;
+}
+
+static void EndSmoothPasses( void )
+{
+	if (!bSmoothPasses)
+		return;
+
+	bSmoothPasses = FALSE;
+	bMoveFlames = TRUE;
+	SDL_GL_SetSwapInterval( normalSwapInterval );
+}
+
+static bool SmoothPass( IDirect3DDevice9 *pd3dDevice, Uint32 *nextTick )
+{
+const double tickLength = 1000/50;
+static double period;			// between pictures
+static double pictureTime;		// time of this picture, in ms after *nextTick
+static long pictures;
+Uint32 passStart = SDL_GetTicks();
+double now = static_cast<int32_t>(passStart - *nextTick);
+bool run = true;
+
+	if (!bSmoothPasses)
+	{
+		bSmoothPasses = TRUE;
+		normalSwapInterval = SDL_GL_GetSwapInterval();
+		SDL_GL_SetSwapInterval( 1 );
+		period = GetRefreshPeriod();
+		pictureTime = now;
+		pictures = 0;
+	}
+	else
+	{
+		if (++pictures % 60 == 0)
+			period = GetRefreshPeriod();	// the window may have moved to another screen
+
+		// Pictures are shown at even intervals, but passes don't start at exactly even times.
+		// So move on by one refresh, and correct any drift from the real time gradually.
+		double previousTime = pictureTime;
+		pictureTime += period;
+		double drift = now - pictureTime;
+		if (fabs( drift ) > period)
+			pictureTime = (now > previousTime) ? now : previousTime;
+		else
+			pictureTime += drift * 0.1;
+	}
+
+	if (pictureTime > 100)
+	{
+		// long stall: carry on from now, don't race to catch up
+		*nextTick = passStart;
+		pictureTime = 0;
+	}
+
+	bSmoothPicture = TRUE;
+	while (run && bSmoothPicture && (pictureTime >= 0))
+	{
+		double fTime = *nextTick / 1000.0;
+
+		run = process_events();
+		bSmoothPicture = SmoothDrawingWanted();		// if not, finish with a normal pass
+		OnFrameMove( pd3dDevice, fTime, static_cast<float>(tickLength / 1000), NULL );
+		SmoothTick();
+		if (bSmoothPicture)
+			FinishGameTick( fTime );
+
+		*nextTick += static_cast<Uint32>(tickLength);
+		pictureTime -= tickLength;
+	}
+
+	// pictureTime is now the time before the next tick, as a negative number
+	if (!bPaused)
+		smoothFraction = (smoothTicks + 1 + pictureTime / tickLength) / frameGap;
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	OnFrameRender( pd3dDevice, DXUTGetTime(), static_cast<float>(period / 1000), NULL );
+	bSmoothPicture = FALSE;
+	bMoveFlames = FALSE;	// until the next tick
+	SDL_GL_SwapWindow( window );
+
+	// The swap doesn't always wait for the screen, e.g. when the window is hidden
+	double elapsed = SDL_GetTicks() - passStart;
+	if (elapsed < period / 2)
+		SDL_Delay( static_cast<Uint32>(period - elapsed) );
+
+	return run;
+}
+#endif
+
 int main(int argc, const char** argv)
 {
 #ifdef __EMSCRIPTEN__
@@ -2010,10 +2909,20 @@ int main(int argc, const char** argv)
 	sprintf(maintitle, "StuntCarRemake v%d.%02d.%02d", V_MAJOR, V_MINOR, V_PATCH);
 	printf("%s\n", maintitle);
 	// get executable folder and cd into it...
-	// this is linux only, will not work on BSD or macOS
+#ifdef __APPLE__
+	// in an app bundle, the base path is Contents/Resources
+	char *basePath = SDL_GetBasePath();
+	if(basePath) {
+		chdir(basePath);
+		printf("chdir(\"%s\")\n", basePath);
+		SDL_free(basePath);
+	}
+#else
+	// this is linux only, will not work on BSD
 	char buf[500];
-	ssize_t bufsized = readlink("/proc/self/exe", buf, sizeof(buf));
+	ssize_t bufsized = readlink("/proc/self/exe", buf, sizeof(buf)-1);
 	if(bufsized>0) {
+		buf[bufsized] = 0;	// readlink() doesn't terminate the string
 		char* p = strrchr(buf, '/');
 		if(*p) {
 			*p=0;
@@ -2021,6 +2930,7 @@ int main(int argc, const char** argv)
 			printf("chdir(\"%s\")\n", buf);
 		}
 	}
+#endif
 #ifdef USE_SDL2
 	SDL_GLContext context = NULL;
 	if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_JOYSTICK)==-1) {
@@ -2035,17 +2945,30 @@ int main(int argc, const char** argv)
 	}
 #endif
 	atexit(SDL_Quit);
+#ifdef USE_SDL2
+	GamepadInit();
+#endif
 
 	TTF_Init();
+
+	// before the command line, which is for this time only
+	UseSavedSettings();
 
 	// crude command line parameter reading
 	int nomsaa = 0;
 	int fullscreen = 0;
 	int desktop = 0;
 	int givehelp = 0;
+	int customWidth = 0;
+	int customHeight = 0;
+	float customScale = 0.0f;
 
 	for (int i=1; i<argc; i++) {
-		if(!strcmp(argv[i], "-f"))
+		if(!strcmp(argv[i], "--wreck"))
+			bWreckEndsRace = true;
+		else if(!strcmp(argv[i], "--crane"))
+			bCrane = true;
+		else if(!strcmp(argv[i], "-f"))
 			fullscreen = 1;
 		else if(!strcmp(argv[i], "--fullscreen"))
 			fullscreen = 1;
@@ -2057,10 +2980,47 @@ int main(int argc, const char** argv)
 			nomsaa = 1;
 		else if(!strcmp(argv[i], "--nomsaa"))
 			nomsaa = 1;
+		else if(!strcmp(argv[i], "--smooth")) {
+#ifdef SMOOTH_DRAWING
+			bSmoothDrawing = TRUE;
+#else
+			printf("Smooth drawing needs an SDL2 build, ignoring --smooth\n");
+#endif
+		}
+		else if((!strcmp(argv[i], "-w") || !strcmp(argv[i], "--width")) && i+1 < argc) {
+			customWidth = atoi(argv[++i]);
+			if(customWidth <= 0) {
+				printf("Error: Invalid width value\n");
+				givehelp = 1;
+			}
+		}
+		else if((!strcmp(argv[i], "-h") || !strcmp(argv[i], "--height")) && i+1 < argc) {
+			customHeight = atoi(argv[++i]);
+			if(customHeight <= 0) {
+				printf("Error: Invalid height value\n");
+				givehelp = 1;
+			}
+		}
+		else if((!strcmp(argv[i], "-s") || !strcmp(argv[i], "--scale")) && i+1 < argc) {
+			customScale = static_cast<float>(atof(argv[++i]));
+			if(customScale <= 0.0f) {
+				printf("Error: Invalid scale value\n");
+				givehelp = 1;
+			}
+		}
 		else givehelp = 1;
 	}
 	if(givehelp) {
-		printf("Unrecognized parameter.\nOptions are:\n\t-f|--fullscreen\tUse fullscreen\n\t-n|--nomsaa\tDisable MSAA\n");
+		printf("Unrecognized parameter.\nOptions are:\n");
+		printf("\t-f|--fullscreen\t\tUse fullscreen\n");
+		printf("\t-d|--desktop\t\tUse desktop fullscreen\n");
+		printf("\t-n|--nomsaa\t\tDisable MSAA\n");
+		printf("\t--smooth\t\tDraw smoothly between physics steps (SDL2)\n");
+		printf("\t--wreck\t\t\tToo much damage wrecks the car and loses the race\n");
+		printf("\t--crane\t\t\tA crane puts the car on the track\n");
+		printf("\t-w|--width <pixels>\tSet window width (e.g., 640, 800, 1280)\n");
+		printf("\t-h|--height <pixels>\tSet window height (e.g., 480, 600, 720)\n");
+		printf("\t-s|--scale <factor>\tSet scale factor (e.g., 1.0, 1.5, 2.0)\n");
 		exit(0);
 	}
 
@@ -2093,9 +3053,12 @@ int main(int argc, const char** argv)
 #endif
 	int flags = 0;
 	wideScreen = 0;
-	int screenH, screenW, screenX, screenY;
+	int screenH, screenW;
 #ifdef USE_SDL2
-	flags = SDL_WINDOW_OPENGL;
+	flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+#ifdef __APPLE__
+	flags |= SDL_WINDOW_ALLOW_HIGHDPI;	// draw at full Retina resolution
+#endif
 #else
 	flags = SDL_OPENGL | SDL_DOUBLEBUF;
 #endif
@@ -2120,7 +3083,11 @@ int main(int argc, const char** argv)
 #endif
 	screenW = 480; screenH = 272;
 #else
-	if(desktop || fullscreen) {
+	// Use custom dimensions if provided
+	if(customWidth > 0 && customHeight > 0) {
+		screenW = customWidth;
+		screenH = customHeight;
+	} else if(desktop || fullscreen) {
 #ifdef USE_SDL2
 		flags |= (desktop)?SDL_WINDOW_FULLSCREEN_DESKTOP:SDL_WINDOW_FULLSCREEN;
 #else
@@ -2128,20 +3095,53 @@ int main(int argc, const char** argv)
 #endif
 		if(desktop) {
 #ifdef USE_SDL2
-			screenW = 640;
-			screenH = 480;
+			screenW = customWidth > 0 ? customWidth : 640;
+			screenH = customHeight > 0 ? customHeight : 480;
 #else
 			const SDL_VideoInfo* infos = SDL_GetVideoInfo();
-			screenW = infos->current_w;
-			screenH = infos->current_h;
+			screenW = customWidth > 0 ? customWidth : infos->current_w;
+			screenH = customHeight > 0 ? customHeight : infos->current_h;
 #endif
 		} else {
-			screenW = 640;
-			screenH = 480;
+			screenW = customWidth > 0 ? customWidth : 640;
+			screenH = customHeight > 0 ? customHeight : 480;
 		}
 	} else {
-		screenW = 800;
-		screenH = 480;
+		// Match the Windows build: open at roughly half the desktop size,
+		// keeping the 16:10 aspect ratio. Custom dimensions/scale still win.
+		if(customWidth > 0) {
+			screenW = customWidth;
+			screenH = customHeight > 0 ? customHeight : (screenW * 10) / 16;
+		} else if(customHeight > 0) {
+			screenH = customHeight;
+			screenW = (screenH * 16) / 10;
+		} else if(customScale > 0.0f) {
+			screenW = static_cast<int>(BASE_WIDTH_WIDESCREEN * customScale);
+			screenH = static_cast<int>(BASE_HEIGHT * customScale);
+		} else {
+#ifdef USE_SDL2
+			SDL_DisplayMode desktopMode;
+			if(SDL_GetDesktopDisplayMode(0, &desktopMode) == 0 &&
+			   desktopMode.w > 0 && desktopMode.h > 0) {
+				screenW = desktopMode.w / 2;
+				screenH = (screenW * 10) / 16;
+			} else {
+				screenW = BASE_WIDTH_WIDESCREEN;
+				screenH = BASE_HEIGHT;
+			}
+#else
+			const SDL_VideoInfo* infos = SDL_GetVideoInfo();
+			if(infos && infos->current_w > 0 && infos->current_h > 0) {
+				screenW = infos->current_w / 2;
+				screenH = (screenW * 10) / 16;
+			} else {
+				screenW = BASE_WIDTH_WIDESCREEN;
+				screenH = BASE_HEIGHT;
+			}
+#endif
+		}
+		if(screenW < 1) screenW = 1;
+		if(screenH < 1) screenH = 1;
 	}
 #endif
 #ifdef USE_SDL2
@@ -2165,6 +3165,7 @@ int main(int argc, const char** argv)
 	SDL_GetWindowSize(window, &screenW, &screenH);
 	SDL_SetWindowTitle(window, maintitle);
 #endif
+#ifndef __APPLE__	// on a Mac it would replace the app's own icon in the Dock while the game runs
 	{
 		// icon...
 		int x,y,n;
@@ -2187,6 +3188,7 @@ int main(int argc, const char** argv)
 			free(img);
 		}
 	}
+#endif
 #ifndef USE_SDL2
 	screen = SDL_SetVideoMode( screenW, screenH, 32, flags );
     if ( screen == NULL ) {
@@ -2207,41 +3209,33 @@ int main(int argc, const char** argv)
 		glEnable(GL_MULTISAMPLE);
 	}
 	SDL_WM_SetCaption(maintitle, NULL);
+	screenW = screen->w;
+	screenH = screen->h;
 #endif
-	// automatic guess the scale
-	float screenScale = 1.;
-	if(screenW/640. < screenH/480.)
-		screenScale = screenW/640.;
-	else
-		screenScale = screenH/480.;
-	// is it a Wide screen ration?
-	if((screenW/screenScale - 640)>=80)
-		wideScreen=1;
-	screenX = (screenW-(wideScreen?800.:640.)*screenScale)/2.;
-	screenY = (screenH-480.*screenScale)/2.;
-	screenW = (wideScreen?800:640)*screenScale;
-	screenH = 480*screenScale;
+	// Choose the logical layout from the window aspect ratio. The Windows build
+	// uses the same 3:2 threshold to select widescreen or standard layout.
+	wideScreen = (screenW * 2 >= screenH * 3);
+#ifdef __APPLE__
+	SetWindowAspect( window, wideScreen ? 800.0f : 4.0f, wideScreen ? 480.0f : 3.0f );
+#endif
+
+	int drawableW = screenW;
+	int drawableH = screenH;
+#ifdef USE_SDL2
+	SDL_GL_GetDrawableSize(window, &drawableW, &drawableH);
+#endif
+	ApplyScreenSize(drawableW, drawableH);
+
+	printf("Display mode: %s, Scale: %.2f, Resolution: %dx%d\n",
+		   wideScreen ? "Widescreen" : "Standard", GetTextScale(), g_screenWidth, g_screenHeight);
 #ifdef USE_SDL2
 	if(flags&SDL_WINDOW_FULLSCREEN || flags&SDL_WINDOW_FULLSCREEN_DESKTOP)
 #else
 	if(flags&SDL_FULLSCREEN)
 #endif
 		SDL_ShowCursor(SDL_DISABLE);
-	glViewport(screenX, screenY, screenW, screenH);
-	glMatrixMode(GL_PROJECTION);
-	glLoadIdentity();
-	screenH = 480;
-	screenW = wideScreen?800:640;
-	glOrtho(0, screenW, screenH, 0, 0, FURTHEST_Z);
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-    D3DXMATRIX matProj;
-	FLOAT fAspect = screenW / 480.0f;
-    D3DXMatrixPerspectiveFovLH( &matProj, D3DX_PI/4, fAspect, 0.5f, FURTHEST_Z );
-    pd3dDevice.SetTransform( D3DTS_PROJECTION, &matProj );
 
 	glEnable(GL_DEPTH_TEST);
 	glAlphaFunc(GL_NOTEQUAL, 0);
@@ -2252,7 +3246,8 @@ int main(int argc, const char** argv)
 	pd3dDevice.SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_DISABLE );
 
 	sound_init();
-
+	if (GetSetting(SETTING_VOLUME) != GetSettingMaximum(SETTING_VOLUME))
+		sound_set_level(GetSetting(SETTING_VOLUME));
 
 	CreateFonts();
 	LoadTextures();
@@ -2274,12 +3269,25 @@ int main(int argc, const char** argv)
 #else
 	bool run = true;
 	double fLastTime = DXUTGetTime();
+	Uint32 nextTick = SDL_GetTicks();
     while( run ) {
+#ifdef SMOOTH_DRAWING
+		if (SmoothDrawingWanted())
+		{
+			run = SmoothPass( &pd3dDevice, &nextTick );
+			fLastTime = DXUTGetTime();
+			continue;
+		}
+		EndSmoothPasses();
+#endif
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		double fTime = DXUTGetTime();
 		run = process_events();
 		OnFrameMove( &pd3dDevice, fTime, fTime - fLastTime, NULL );
+#ifdef SMOOTH_DRAWING
+		SmoothTick();
+#endif
         OnFrameRender( &pd3dDevice, fTime, fTime - fLastTime, NULL );
 #ifdef USE_SDL2
 		SDL_GL_SwapWindow(window);
@@ -2287,15 +3295,21 @@ int main(int argc, const char** argv)
 		SDL_GL_SwapBuffers();
 #endif
 
-		int32_t timetowait = (1.0f/50.0f - (fTime-fLastTime))*1000;
-		//int32_t timetowait = (1.0f/60.0f - (fTime-fLastTime))*1000;
-		if (timetowait>0)
+		// Each pass is one 50Hz game tick. Wait for a fixed deadline rather than
+		// using the length of the previous pass, which already includes its delay.
+		nextTick += 1000/50;
+		int32_t timetowait = static_cast<int32_t>(nextTick - SDL_GetTicks());
+		if (timetowait > 0)
 			SDL_Delay(timetowait);
+		else if (timetowait < -100)
+			nextTick = SDL_GetTicks();	// long stall: carry on from now, don't race to catch up
 
 		fLastTime = fTime;
     }
 #endif
 	FreeData();
+
+	CloseFonts();
 
 	sound_destroy();
 	TTF_Quit();

@@ -1,32 +1,204 @@
 # stuntcarremake
 
-[![stuntcarremake Linux build status](https://travis-ci.org/ptitSeb/stuntcarremake.svg?branch=master)](https://travis-ci.org/ptitSeb/stuntcarremake "stuntcarremake Linux build status") [![stuntcarremake Windows build status](https://ci.appveyor.com/api/projects/status/3b9bd69a4vsy0eu6/branch/master?svg=true)](https://ci.appveyor.com/project/ptitSeb/stuntcarremake/branch/master "stuntcarremake Windows Build status")
+[![stuntcarremake build status](https://github.com/ptitSeb/stuntcarremake/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/ptitSeb/stuntcarremake/actions/workflows/build.yml "stuntcarremake build status")
 
-This is a port to Linux & OpenPandora of Stunt Car Racer Remake, a windows remake of the old Stunt Car Racer from the AtariST/Amiga time.
+This is a port to Linux, macOS, OpenPandora and the web of Stunt Car Racer Remake, a Windows remake of the old Stunt Car Racer from the Atari ST/Amiga time.
 
-To build on Linux, simply use `make LINUX=1`
-For ODroid it will be `make ODROID=1`
-and for PocketCHIP: `make CHIP=1`
-a simple `make` will build for Pandora.
-Also, you can also use SDL2 instead of SDL1, by adding `SDL=2` to the make command (so SDL2 Linux is `make LINUX=1 SDL=2`)
+## What each build can do
 
-You can play Emscripten version, built using [gl4es](https://github.com/ptitSeb/gl4es) here: [Web version](http://ptitseb.github.io/stuntcarremake/)
+Apart from Windows, the builds use SDL for the window, keyboard and gamepads,
+either SDL2 or the older SDL 1.2. The macOS and web builds always use SDL2.
+Linux uses SDL 1.2 unless it is built with `-DSTUNT_SDL2=ON` (see Building).
+This README calls the builds that use SDL2 "SDL2 builds".
+
+| | Windows | macOS | Linux, SDL2 | Linux, SDL 1.2 | Web |
+| --- | --- | --- | --- | --- | --- |
+| Resizable window | Yes | Yes | Yes | No | Yes |
+| Gamepad | Yes | Yes | Yes | No | Yes |
+| Gamepad in the menus | Yes (untested) | Yes | Yes | No | Yes |
+| Gamepad D-pad for turning | No | Yes | Yes | No | Yes |
+| Smooth drawing | No | Yes | Yes | No | No |
+| Sound volume | No | Yes | Yes | Yes | Yes |
+| Settings are saved | Yes (untested) | Yes | Yes | Yes | No |
+
+The other platforms (Pandora, Pyra, ODROID, CHIP) use SDL 1.2 by default.
+
+## Building
+
+The game is built with CMake. Select the target platform with the
+`STUNT_PLATFORM` cache variable: `LINUX` (default on desktop), `PANDORA`,
+`PYRA`, `ODROID`, `ODROIDN1`, `CHIP` or `MACOS` (default on a Mac).
+
+### Linux
+
+```sh
+cmake -S . -B build -DSTUNT_PLATFORM=LINUX -DSTUNT_SDL2=ON
+cmake --build build -j
+```
+
+Useful options:
+
+- `STUNT_SDL2=ON` uses SDL2 instead of SDL 1.2 (default: SDL 1.2)
+- `STUNT_GLES=ON` uses OpenGL ES instead of desktop OpenGL
+- `STUNT_32BIT=ON` builds a 32-bit executable
+- `-DCMAKE_BUILD_TYPE=Debug|Release|Profile` selects the build configuration
+  (default: `Release`)
+
+### macOS
+
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install cmake pkg-config sdl2 sdl2_ttf openal-soft glm
+export PKG_CONFIG_PATH="$(brew --prefix openal-soft)/lib/pkgconfig"
+cmake -S . -B build -DSTUNT_PLATFORM=MACOS
+cmake --build build -j
+open build/StuntCarRacer.app
+```
+
+This makes an app with the data files inside. It still needs the Homebrew
+libraries to run. It always uses SDL2. Tested on Apple Silicon.
+
+Cmd+Return switches full screen on and off.
+
+### Windows (Visual Studio)
+
+```sh
+cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+cmake --build build --config Release
+```
+
+Use `-A x64` for a 64-bit build. The Microsoft DirectX SDK (June 2010) is
+required. If CMake cannot find it, set `-DSTUNT_DXSDK_DIR=<sdk root>`. The
+generated Visual Studio solution provides `Debug`, `Release` and `Profile`
+configurations.
+
+### Emscripten
+
+```sh
+emcmake cmake -S . -B build-emscripten -DSTUNT_PLATFORM=EMSCRIPTEN
+cmake --build build-emscripten
+```
+
+The web build is written to `docs/index.html`; the build creates that directory
+itself, and nothing is committed there. gl4es is expected at `../gl4es`;
+override this with `-DSTUNT_GL4ES_DIR=<path>`.
+
+You can play the Emscripten version, built using
+[gl4es](https://github.com/ptitSeb/gl4es) here:
+[Web version](http://ptitseb.github.io/stuntcarremake/)
+
+The published page is built by the workflow on master and deployed to GitHub
+Pages, so it is not a file of this repository.
 
 Some code (the OpenAL part) come from Forsaken/ProjectX port by chino.
 
-Controls are:
-On Linux / Windows
- 4 Arrows for Turning / Accelerate / Brake
- Space for Boost
+## Dynamic Window Resizing
 
-On Pandora
- DPad Left/Right for turning
- (X) Accelerate
- (B) Brake
- (R) Boost
+The Windows build and the SDL2 builds (see above) support arbitrary window sizes:
+
+- **Resizable window** with automatic aspect ratio preservation (800:480 for widescreen, 4:3 for standard)
+- **Dynamic font scaling** - fonts and UI text scale based on window size
+- **Dynamic cockpit scaling** - cockpit overlay scales proportionally with window resolution
+- **Intelligent positioning** - UI elements maintain proper positioning at any resolution
+
+**Technical Details:**
+- Windows uses a Win32 `WM_SIZING` handler; Linux and the web use SDL2 window resize events;
+  on macOS the system itself keeps the window's shape, also when zooming it from the title bar
+- In full screen on macOS, the picture keeps its shape with black bars at the sides
+- Rendering uses the real DirectX backbuffer or OpenGL drawable dimensions
+- The initial window size follows the Windows build: roughly half the desktop size at 16:10
+- Base resolutions: 800x480 (widescreen) or 640x480 (standard)
+- All scaling factors calculated dynamically from current vs base resolution
+
+**Contributors:** Windows enhancements by omenoid <akaunist@gmail.com> (2025-11-30)
+
+## Controls
+
+On Windows, macOS, Linux and the web:
+
+- Arrow keys to turn, accelerate and brake
+- Space for boost (Shift too, except on Windows)
+- R turns the car round
+- P pauses, O resumes
+- M goes back to the track menu
+- Esc opens the paused menu
+- I switches smooth drawing on and off (macOS and Linux SDL2 builds, see below)
+- Cmd+Return switches full screen on and off (macOS)
+
+In the menus, the up and down arrows move and Enter or Space chooses. Left and right
+(or Enter) change the league and the settings. Esc goes back, and on the main menu it
+moves to Quit and then quits (not on the web). The paused menu can turn the car round,
+start the race again or go back to the track menu. The keys 1 to 8, S, L and M still
+work as well.
+
+The main menu has a page of settings, which are saved (see below).
+
+Damage shows as a crack and holes along the top of the cockpit. With "Damage wrecks the
+car" on the settings page, or `--wreck` (not on Windows or the web), it counts, as on the Amiga: it lasts for the whole
+race, also when the car is put back on the track, and if the crack reaches the
+other side the car is wrecked and the race is lost.
+
+With "Crane" on the settings page, or `--crane` (not on Windows or the web), a crane puts the car on the track, as on
+the Amiga: it lifts the car from beside the track and swings it over the road. At the
+start of a race it drops the car by itself, and the opponent waits for that. When the
+car has come off the track, press boost to drop it.
+
+With a gamepad (Windows, and the SDL2 builds: see "What each build can do").
+Buttons are named Xbox style, with the PlayStation names in brackets.
+
+- Left stick for turning (or the D-pad, SDL2 builds)
+- Right trigger to accelerate, left trigger or B (Circle) to brake
+- A (Cross) for boost
+- In the menus: D-pad or left stick to move, A (Cross) to choose,
+  B (Circle) to go back
+- Start (Options) to pause and resume, Back (Share or Create) for the track menu
+
+On Pandora:
+
+- D-pad left/right for turning
+- (X) Accelerate
+- (B) Brake
+- (R) Boost
+
+## Smooth drawing
+
+The macOS and Linux SDL2 builds can draw at the screen's refresh rate instead
+of at each physics step. Each picture is drawn part way between the last two
+physics steps, so the picture is about one step (roughly 120 ms) behind the
+game. The physics and the 50 Hz game tick are not changed. It is off by
+default: switch it on on the settings page, start the game with `--smooth`, or press I
+while playing.
+
+## Saved settings
+
+The settings page, the scenery (F4), smooth drawing (I), and the last track and league
+are saved in a text file as soon as they change:
+
+- macOS: `~/Library/Application Support/StuntCarRacer/settings.txt`
+- Linux: `~/.config/stuntcarracer/settings.txt` (or in `$XDG_CONFIG_HOME`)
+- Windows: `%APPDATA%\StuntCarRacer\settings.txt`
+
+On the web they last until the page is closed. Options such as `--wreck` count for that
+game only and are not saved. Delete the file to go back to the normal settings.
 
 [![Play on Youtube](https://img.youtube.com/vi/qKTFntQtG6E/0.jpg)](https://www.youtube.com/watch?v=qKTFntQtG6E)
 
 Here is a video on StuntCarRemake running on the OpenPandora
 
 Original project is here: http://sourceforge.net/projects/stuntcarremake/
+
+## Licence
+
+The code of this project - its sources, build files and packaging - is licensed
+under the [GNU Lesser General Public License version 3](https://www.gnu.org/licenses/lgpl-3.0.html),
+or at your option any later version (`LGPL-3.0-or-later`). See
+[LICENSE](LICENSE) for the full text.
+
+That grant does not cover the game's own content (`Bitmap/`, `Sounds/`,
+`Tracks/`, the icons and the disassembly kept in `Reference only/`), nor the
+third-party components the port carries with it: the Microsoft DXUT framework
+in `Common/`, `stb_image.h`, the DejaVu font, and the OpenAL code adapted from
+the Forsaken/ProjectX port by chino. It also does not reach the text inherited
+from the unlicensed SourceForge release this port started from - only the work
+added here since. See [THIRD-PARTY.md](THIRD-PARTY.md) for the item-by-item list.

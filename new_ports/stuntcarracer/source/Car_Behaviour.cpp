@@ -1,3 +1,18 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2012-2026 ptitSeb and contributors
+ *
+ * This file is part of Stunt Car Racer Remake and is licensed under the GNU
+ * Lesser General Public License v3 or later.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or (at your
+ * option) any later version. See LICENSE for the full text.
+ *
+ * Code inherited from the upstream StuntCarRemake source, and the game
+ * assets, are not covered by this licence: see THIRD-PARTY.md.
+ */
 /**************************************************************************
 
     Car Behaviour.cpp - Functions relating to player's car behaviour
@@ -89,6 +104,7 @@ extern bool bTestKey;
 #define	OFF_ROAD_HEIGHT	0x1000
 
 #define	OFF_TRACK_LIMIT	64		// count after which player is put back on track
+#define	CRANE_OFF_TRACK_LIMIT	16	// the same with the crane, as Amiga StuntCarRacer
 
 #define	WRECKED			(wreck_wheel_height_reduction != 0)
 #define	NOT_WRECKED		(wreck_wheel_height_reduction == 0)
@@ -114,6 +130,7 @@ long front_left_damage = 0,
 long damaged = 0;
 long new_damage = 0;
 long nholes = 0;
+bool raceFinished, raceWon;
 
 long car_collision_x_acceleration,
 	 car_collision_y_acceleration,
@@ -187,8 +204,24 @@ static long smaller_limit_required = FALSE;
 
 static long wreck_wheel_height_reduction = 0;		// 0x200 if wrecked
 
-	// set the on_chains flag to FALSE for now (won't implement chains at first)
+// Whether the damage can wreck the car and lose the race, as in Amiga StuntCarRacer (--wreck).
+// The damage then stays when the car is put back on the track.
+bool bWreckEndsRace = false;
+bool carWrecked = false;
+
+	// TRUE while the car hangs from the crane
 static long on_chains = FALSE;
+
+// Whether a crane puts the car on the track, as in Amiga StuntCarRacer (--crane). At the start of a
+// race it lifts the car from the ground and lets it go by itself. After that the opponent doesn't
+// wait, and the crane lets the car go when the player presses boost.
+bool bCrane = false;
+static long chains_countdown = 0;		// 240 to 228: lifting, swinging over the road. Below: ready to drop
+static bool swing_from_left = false;	// the side of the road it lifts the car on: where the car came off
+static long swing_magnitude = 0;		// how far out the car swings to
+static long required_raise_height = 0;	// the road's, in the same units as player_y >> 11
+static bool boost_pressed = false;
+static long chains_y = 96, chains_y_speed = 8;	// where the chains are in the Amiga's picture: 96 is out of it
 
 static long player_distance_off_road;	// used to determine the value below
 static long off_map_status = 0;	// not set exactly like Amiga StuntCarRacer
@@ -296,6 +329,7 @@ static void CalculateCarCollisionAcceleration (long average_amount_below_road);
 static void CalculateInclinationSinCos (long inclination_in,
 										long *inclination_sin_out,
 										long *inclination_cos_out);
+static void HangCarFromCrane (long height);
 static void LiftCarOntoTrack (void);
 
 static void CalculateTotalAcceleration (void);
@@ -329,6 +363,10 @@ static void CalcCurveMeasurements (long piece,
 								   double *distance_from_centre_out);
 
 static void PositionCarAbovePiece (long piece);
+static void ResetJumpFailures (void);
+static long ChooseRestartPiece (long piece);
+static long SegmentRise (long piece, long segment);
+static bool PlayerInGap (void);
 static void UpdateEngineRevs (void);
 static void DrawDustClouds (void);
 static void DrawSparks (void);
@@ -350,6 +388,8 @@ static bool OpenAmigaRecording( void );
 /*																							*/
 /*	Description:	Reset all car behaviour variables to their initial state				*/
 /*	======================================================================================= */
+
+extern bool bNewGame;
 
 void ResetPlayer (void)
 	{
@@ -402,13 +442,12 @@ void ResetPlayer (void)
 
 	smaller_limit_required = FALSE;
 
-	wreck_wheel_height_reduction = 0;		// 0x200 if wrecked
-
 	drop_start_done = TRUE;
 	touching_road = FALSE;
 
-	// set the on_chains flag to FALSE for now (won't implement chains at first)
 	on_chains = FALSE;
+	chains_countdown = 0;
+	chains_y = 96;
 
 	// calculated
 	player_distance_off_road = 0;
@@ -437,13 +476,19 @@ void ResetPlayer (void)
 	old_front_right_difference = 0;
 	old_rear_difference = 0;
 
-	front_left_damage = 0;
-	front_right_damage = 0;
-	rear_damage = 0;
+	if (bNewGame || !bWreckEndsRace)
+		{
+		wreck_wheel_height_reduction = 0;		// 0x200 if wrecked
+		carWrecked = false;
 
-	new_damage = 0;
-	smashed_countdown = 0;
-	nholes = 0;
+		front_left_damage = 0;
+		front_right_damage = 0;
+		rear_damage = 0;
+
+		new_damage = 0;
+		smashed_countdown = 0;
+		nholes = 0;
+		}
 
 	// calculated
 	car_collision_x_acceleration = 0;
@@ -491,9 +536,11 @@ extern long TrackID;
 extern TRACK_PIECE Track[MAX_PIECES_PER_TRACK];
 extern long Track_Map[NUM_TRACK_CUBES][NUM_TRACK_CUBES];	// [x][z]
 extern long NumTrackPieces;
+extern long NumTrackSegments;
 extern long PlayersStartPiece;
 extern long StartLinePiece;
 extern long HalfALapPiece;
+extern bool bSuperLeague;
 
 
 long INITIALISE_PLAYER = TRUE;
@@ -526,29 +573,44 @@ void CarBehaviour (DWORD input,
 		}
 
 
+	if (carWrecked) off_track_count = 0;	// it stays where it is
+
 	// reset player and control action replay as required
-	if ((off_track_count > OFF_TRACK_LIMIT) ||
+	const long off_track_limit = bCrane ? CRANE_OFF_TRACK_LIMIT : OFF_TRACK_LIMIT;
+	if ((off_track_count > off_track_limit) ||
 	    (bNewGame) ||
 		(ReplayRequested))
 		{
+		const bool race_start = (bNewGame || ReplayRequested);
 		ResetPlayer();
+		if (race_start)
+			swing_from_left = false;
+		drop_start_done = (bCrane && !race_start);	// for PositionCarAbovePiece
 
 		if (bNewGame || ReplayRequested)
 			{
 			// reset all animated objects
 			ResetDrawBridge();
+			ResetJumpFailures();
 			ReplayFinished = FALSE;
 			}
 
-		if (off_track_count > OFF_TRACK_LIMIT)
+		if (off_track_count > off_track_limit)
 			{
-			PositionCarAbovePiece(player_current_piece);
+			long restart_piece = player_current_piece;
+
+			// a car in a gap may be against the far wall, so go back before the gap, not beyond it
+			if (PlayerInGap())
+				{
+				restart_piece--; if (restart_piece < 0) restart_piece = (NumTrackPieces - 1);
+				}
+
+			PositionCarAbovePiece(ChooseRestartPiece(restart_piece));
 			}
 		else
 			{
 			PositionCarAbovePiece(PlayersStartPiece);
 			}
-		drop_start_done = FALSE;
 
 		if (bNewGame)
 			{
@@ -604,7 +666,7 @@ void CarBehaviour (DWORD input,
 	CarMovement();
 	UpdateEngineRevs();
 
-	if (touching_road) drop_start_done = TRUE;	// Amiga StuntCarRacer does this differently
+	if ((touching_road) && (! bCrane)) drop_start_done = TRUE;	// Amiga StuntCarRacer does this differently
 
 
 	// output player values for use by functions that draw the world
@@ -681,8 +743,8 @@ void LimitViewpointY (long *y)
 		// Use the CalculateActualWheelHeights() calculations in reverse, with road height, to calculate adjusted player_y
 		/*
 		front_right_actual_height = player_y;
-		front_right_actual_height += ((long)sin_x << (4+15-LOG_PRECISION));
-		front_right_actual_height -= ((long)sin_z << (3+15-LOG_PRECISION));
+		front_right_actual_height += (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
+		front_right_actual_height -= (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
 		front_right_actual_height >>= 8;
 		*/
 #if 0
@@ -692,8 +754,8 @@ void LimitViewpointY (long *y)
 #endif
 			ry = (front_right_road_height - Y_ADJUSTMENT_THRESHOLD) << 8;
 
-		ry += ((long)sin_z << (3+15-LOG_PRECISION));
-		ry -= ((long)sin_x << (4+15-LOG_PRECISION));
+		ry += (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
+		ry -= (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
 //		VALUE2 = ry;
 		}
 
@@ -704,8 +766,8 @@ void LimitViewpointY (long *y)
 		// Use the CalculateActualWheelHeights() calculations in reverse, with road height, to calculate adjusted player_y
 		/*
 		front_left_actual_height = player_y;
-		front_left_actual_height += ((long)sin_x << (4+15-LOG_PRECISION));
-		front_left_actual_height += ((long)sin_z << (3+15-LOG_PRECISION));
+		front_left_actual_height += (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
+		front_left_actual_height += (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
 		front_left_actual_height >>= 8;
 		*/
 #if 0
@@ -715,8 +777,8 @@ void LimitViewpointY (long *y)
 #endif
 			ly = (front_left_road_height - Y_ADJUSTMENT_THRESHOLD) << 8;
 
-		ly -= ((long)sin_z << (3+15-LOG_PRECISION));
-		ly -= ((long)sin_x << (4+15-LOG_PRECISION));
+		ly -= (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
+		ly -= (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
 //		VALUE3 = ly;
 		}
 
@@ -832,6 +894,8 @@ static void CarControl (DWORD input)
 	else
 		boost_flag = TRUE;
 
+	boost_pressed = boost;
+
 	if ((player_z_speed < 120*256) && (! on_chains) && (NOT_WRECKED))
 		{
 		if (accelerate)
@@ -872,14 +936,14 @@ static void CarControl (DWORD input)
 
 
 static void BoostPower (long boost_flag,
-						long accelerate,
-						long brake)
+						long accel_flag,
+						long brake_flag)
 	{
 	boost_activated = 0;
 
 	if ((! boost_flag) && (NOT_WRECKED))
 		{
-		if (accelerating || (accelerate || brake))
+		if (accelerating || (accel_flag || brake_flag))
 			{
 			if (boostReserve > 0)
 				{
@@ -976,19 +1040,30 @@ static void CarMovement (void)
 	// 23/08/1998 - extra bit to set flags
 	if (player_distance_off_road >= (256-ROAD_WIDTH/2))
 		{
+		if ((off_map_status == 0) && (! on_chains))
+			swing_from_left = (players_road_x_position < ROAD_WIDTH/2);
 		off_map_status = 0x80;
 		}
 	else
 		{
 		off_map_status = 0;
-		off_track_count = 0;
+		if (!PlayerInGap())
+			off_track_count = 0;
 		smaller_limit_required = FALSE;
 		}
 
-	if ((off_map_status != 0) && (touching_road) && (player_y < 0x1000000))
+	if ((off_map_status != 0) && (touching_road) && (! on_chains) && (player_y < 0x1000000))
 		{
 		off_track_count++;
 		smaller_limit_required = TRUE;
+		}
+	else if (PlayerInGap() &&
+			 ((off_track_count != 0) ||
+			  ((touching_road) && (SegmentRise(player_current_piece, player_current_segment) >= 0))))
+		{
+		// There is no way out of a gap, so count this as off the track too. Start when the car has
+		// landed, not at the wall it jumps from; then it may keep bouncing against the walls.
+		off_track_count++;
 		}
 
 
@@ -1071,20 +1146,20 @@ static void CalculateWheelXZOffsets (void)
 	short *trig_coeffs = TrigCoefficients();
 
 	// rear wheel is just (0, 0, -CAR_LENGTH/2) split into components
-	rear_wheel_x_offset = ((long)trig_coeffs[Z_X_COMP] * (-CAR_LENGTH/2) * PC_FACTOR);
-	rear_wheel_z_offset = ((long)trig_coeffs[Z_Z_COMP] * (-CAR_LENGTH/2) * PC_FACTOR);
+	rear_wheel_x_offset = (static_cast<long>(trig_coeffs[Z_X_COMP]) * (-CAR_LENGTH/2) * PC_FACTOR);
+	rear_wheel_z_offset = (static_cast<long>(trig_coeffs[Z_Z_COMP]) * (-CAR_LENGTH/2) * PC_FACTOR);
 
 	// front left wheel is just (-CAR_WIDTH/2, 0, CAR_LENGTH/2) split into components
-	front_left_wheel_x_offset = ((long)trig_coeffs[X_X_COMP] * (-CAR_WIDTH/2) * PC_FACTOR);
-	front_left_wheel_x_offset += ((long)trig_coeffs[Z_X_COMP] * (CAR_LENGTH/2) * PC_FACTOR);
-	front_left_wheel_z_offset = ((long)trig_coeffs[X_Z_COMP] * (-CAR_WIDTH/2) * PC_FACTOR);
-	front_left_wheel_z_offset += ((long)trig_coeffs[Z_Z_COMP] * (CAR_LENGTH/2) * PC_FACTOR);
+	front_left_wheel_x_offset = (static_cast<long>(trig_coeffs[X_X_COMP]) * (-CAR_WIDTH/2) * PC_FACTOR);
+	front_left_wheel_x_offset += (static_cast<long>(trig_coeffs[Z_X_COMP]) * (CAR_LENGTH/2) * PC_FACTOR);
+	front_left_wheel_z_offset = (static_cast<long>(trig_coeffs[X_Z_COMP]) * (-CAR_WIDTH/2) * PC_FACTOR);
+	front_left_wheel_z_offset += (static_cast<long>(trig_coeffs[Z_Z_COMP]) * (CAR_LENGTH/2) * PC_FACTOR);
 
 	// front right wheel is just (CAR_WIDTH/2, 0, CAR_LENGTH/2) split into components
-	front_right_wheel_x_offset = ((long)trig_coeffs[X_X_COMP] * (CAR_WIDTH/2) * PC_FACTOR);
-	front_right_wheel_x_offset += ((long)trig_coeffs[Z_X_COMP] * (CAR_LENGTH/2) * PC_FACTOR);
-	front_right_wheel_z_offset = ((long)trig_coeffs[X_Z_COMP] * (CAR_WIDTH/2) * PC_FACTOR);
-	front_right_wheel_z_offset += ((long)trig_coeffs[Z_Z_COMP] * (CAR_LENGTH/2) * PC_FACTOR);
+	front_right_wheel_x_offset = (static_cast<long>(trig_coeffs[X_X_COMP]) * (CAR_WIDTH/2) * PC_FACTOR);
+	front_right_wheel_x_offset += (static_cast<long>(trig_coeffs[Z_X_COMP]) * (CAR_LENGTH/2) * PC_FACTOR);
+	front_right_wheel_z_offset = (static_cast<long>(trig_coeffs[X_Z_COMP]) * (CAR_WIDTH/2) * PC_FACTOR);
+	front_right_wheel_z_offset += (static_cast<long>(trig_coeffs[Z_Z_COMP]) * (CAR_LENGTH/2) * PC_FACTOR);
 
 	// could also possibly work out the wheel y offsets here
 	// rather than doing it in calculate.actual.wheel.heights
@@ -1792,15 +1867,15 @@ static void CalcSurfacePosition (long piece,
 
 
 		// calculate surface x position
-		if (distance_from_centre < (double)radius)
-			d = (double)radius - distance_from_centre;
+		if (distance_from_centre < static_cast<double>(radius))
+			d = static_cast<double>(radius) - distance_from_centre;
 		else
-			d = distance_from_centre - (double)radius;
+			d = distance_from_centre - static_cast<double>(radius);
 
-		surface_x = ((long)((d * SURFACE_SIZE) / (ROAD_WIDTH * PC_FACTOR)));
+		surface_x = (static_cast<long>((d * SURFACE_SIZE) / (ROAD_WIDTH * PC_FACTOR)));
 		// Also calculate road_x if required (it has a different range to surface_x)
 		if (road_x)
-			*road_x = ((long)(d / PC_FACTOR));
+			*road_x = (static_cast<long>(d / PC_FACTOR));
 
 		if (surface_x >= SURFACE_SIZE) surface_x = SURFACE_SIZE-1;
 		*sx = surface_x;
@@ -1911,21 +1986,21 @@ static void CalculateActualWheelHeights (void)
 
 	rear_actual_height = player_y;
 	// 29/06/1998 - sign changed on next line
-	rear_actual_height -= ((long)sin_x << (4+15-LOG_PRECISION));
+	rear_actual_height -= (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
 	rear_actual_height >>= 8;
 
 	front_right_actual_height = player_y;
 	// 29/06/1998 - sign changed on next line
-	front_right_actual_height += ((long)sin_x << (4+15-LOG_PRECISION));
+	front_right_actual_height += (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
 	// 29/06/1998 - sign changed on next line
-	front_right_actual_height -= ((long)sin_z << (3+15-LOG_PRECISION));
+	front_right_actual_height -= (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
 	front_right_actual_height >>= 8;
 
 	front_left_actual_height = player_y;
 	// 29/06/1998 - sign changed on next line
-	front_left_actual_height += ((long)sin_x << (4+15-LOG_PRECISION));
+	front_left_actual_height += (static_cast<long>(sin_x) << (4+15-LOG_PRECISION));
 	// 29/06/1998 - sign changed on next line
-	front_left_actual_height += ((long)sin_z << (3+15-LOG_PRECISION));
+	front_left_actual_height += (static_cast<long>(sin_z) << (3+15-LOG_PRECISION));
 	front_left_actual_height >>= 8;
 	return;
 	}
@@ -1944,21 +2019,21 @@ static void CalculateXZSpeeds (void)
 	// this function basically does the same as RotateCoordinate,
 	// then removes the precision from the resulting values
 
-	player_x_speed =  ((player_world_x_speed * (long)trig_coeffs[X_X_COMP]) >> LOG_PRECISION);
-	player_x_speed += ((player_world_y_speed * (long)trig_coeffs[X_Y_COMP]) >> LOG_PRECISION);
-	player_x_speed += ((player_world_z_speed * (long)trig_coeffs[X_Z_COMP]) >> LOG_PRECISION);
+	player_x_speed =  ((player_world_x_speed * static_cast<long>(trig_coeffs[X_X_COMP])) >> LOG_PRECISION);
+	player_x_speed += ((player_world_y_speed * static_cast<long>(trig_coeffs[X_Y_COMP])) >> LOG_PRECISION);
+	player_x_speed += ((player_world_z_speed * static_cast<long>(trig_coeffs[X_Z_COMP])) >> LOG_PRECISION);
 
 	player_y_speed = 0;	// zero for current implementation
 
 // player's Y speed not used but would be calculated as :-
 //
-//	player_y_speed =  ((player_world_x_speed * (long)trig_coeffs[Y_X_COMP]) >> LOG_PRECISION);
-//	player_y_speed += ((player_world_y_speed * (long)trig_coeffs[Y_Y_COMP]) >> LOG_PRECISION);
-//	player_y_speed += ((player_world_z_speed * (long)trig_coeffs[Y_Z_COMP]) >> LOG_PRECISION);
+//	player_y_speed =  ((player_world_x_speed * static_cast<long>(trig_coeffs[Y_X_COMP])) >> LOG_PRECISION);
+//	player_y_speed += ((player_world_y_speed * static_cast<long>(trig_coeffs[Y_Y_COMP])) >> LOG_PRECISION);
+//	player_y_speed += ((player_world_z_speed * static_cast<long>(trig_coeffs[Y_Z_COMP])) >> LOG_PRECISION);
 
-	player_z_speed =  ((player_world_x_speed * (long)trig_coeffs[Z_X_COMP]) >> LOG_PRECISION);
-	player_z_speed += ((player_world_y_speed * (long)trig_coeffs[Z_Y_COMP]) >> LOG_PRECISION);
-	player_z_speed += ((player_world_z_speed * (long)trig_coeffs[Z_Z_COMP]) >> LOG_PRECISION);
+	player_z_speed =  ((player_world_x_speed * static_cast<long>(trig_coeffs[Z_X_COMP])) >> LOG_PRECISION);
+	player_z_speed += ((player_world_y_speed * static_cast<long>(trig_coeffs[Z_Y_COMP])) >> LOG_PRECISION);
+	player_z_speed += ((player_world_z_speed * static_cast<long>(trig_coeffs[Z_Z_COMP])) >> LOG_PRECISION);
 	return;
 }
 
@@ -1983,7 +2058,7 @@ set.wheel.rotation.speed :-
 		}
 
 	// touching road
-	if (abs(players.z.speed) < 0x800)
+	if (abs(players.z.speed) < WHEEL_SPEED_LOW_THRESHOLD)
 		{
 		// multiply by 8 and use as wheel speed
 		wheel.rotation.speed = abs(players.z.speed) * 8;
@@ -1991,32 +2066,32 @@ set.wheel.rotation.speed :-
 	else
 		{
 		// double it, add $3000 and use as wheel speed
-		wheel.rotation.speed = (abs(players.z.speed) * 2) + 0x3000;
-		if (wheel.rotation.speed > 0xffff)
-			wheel.rotation.speed = 0xff00;		// set to maximum value
+		wheel.rotation.speed = (abs(players.z.speed) * 2) + WHEEL_SPEED_HIGH_OFFSET;
+		if (wheel.rotation.speed > WHEEL_SPEED_MAX)
+			wheel.rotation.speed = WHEEL_SPEED_MAX_CLAMPED;		// set to maximum value
 		}
 	return;
 */
-static void SetOneWheelRotationSpeed(long touching_road, long player_z_speed, long *wheel_rotation_speed)
+static void SetOneWheelRotationSpeed(long wheel_touching_road, long wheel_z_speed, long *wheel_rotation_speed)
 {
-	if(touching_road == 0) 
+	if(wheel_touching_road == 0) 
 	{
 		// Not touching road, so reduce wheel speed by one quarter
 		long reduction = (*wheel_rotation_speed) / 4;
 		*wheel_rotation_speed -= reduction;
 		return;
 	}
-	if(abs(player_z_speed) < 0x800)
+	if(abs(wheel_z_speed) < WHEEL_SPEED_LOW_THRESHOLD)
 		{
 		// multiply by 8 and use as wheel speed
-		*wheel_rotation_speed = abs(player_z_speed) * 8;
+		*wheel_rotation_speed = abs(wheel_z_speed) * 8;
 		}
 	else
 		{
 		// double it, add $3000 and use as wheel speed
-		*wheel_rotation_speed = (abs(player_z_speed) * 2) + 0x3000;
-		if (*wheel_rotation_speed > 0xffff)
-			*wheel_rotation_speed = 0xff00;		// set to maximum value
+		*wheel_rotation_speed = (abs(wheel_z_speed) * 2) + WHEEL_SPEED_HIGH_OFFSET;
+		if (*wheel_rotation_speed > WHEEL_SPEED_MAX)
+			*wheel_rotation_speed = WHEEL_SPEED_MAX_CLAMPED;		// set to maximum value
 		}
 }
 
@@ -2041,15 +2116,15 @@ static void CalculateGravityAcceleration (void)
 
 	// Acceleration along car's X axis
 	gravity_x_acceleration = ((-GRAVITY_ACCELERATION *
-											(long)trig_coeffs[X_Y_COMP]) >> LOG_PRECISION);
+											static_cast<long>(trig_coeffs[X_Y_COMP])) >> LOG_PRECISION);
 
 	// Acceleration along car's Y axis
 	gravity_y_acceleration = ((-GRAVITY_ACCELERATION *
-											(long)trig_coeffs[Y_Y_COMP]) >> LOG_PRECISION);
+											static_cast<long>(trig_coeffs[Y_Y_COMP])) >> LOG_PRECISION);
 
 	// Acceleration along car's Z axis
 	gravity_z_acceleration = ((-GRAVITY_ACCELERATION *
-											(long)trig_coeffs[Z_Y_COMP]) >> LOG_PRECISION);
+											static_cast<long>(trig_coeffs[Z_Y_COMP])) >> LOG_PRECISION);
 
 #ifdef	HIGHER_FRAME_RATE
 	// 08/11/1998 - allow four times the frame rate by dividing accelerations by four
@@ -2430,9 +2505,122 @@ static void CalculateInclinationSinCos (long inclination_in,
 	}
 
 
+// Beside the road, with the chains on. height is the road's
+static void HangCarFromCrane (long height)
+	{
+	on_chains = TRUE;
+	required_raise_height = height >> 3;
+	if (drop_start_done)
+		{
+		player_y = (height + 0x1800) * 256;
+		chains_countdown = 230;
+		}
+	else
+		{
+		player_y = OFF_ROAD_HEIGHT * 256;	// on the ground
+		chains_countdown = 240;
+		}
+
+	chains_y = 176;
+	chains_y_speed = 8;
+	CalculatePlayersRoadPosition();
+	}
+
+
+// The chains pull the car to a height above the road. Returns true once it's about there, or above
+static bool RaiseCarOffGround (long height)
+	{
+	long difference = (player_y >> 11) - required_raise_height - (height * 256);
+	long pull = (difference >> 3) - 256;
+
+	if (pull < -512) pull = -512;
+	car_collision_y_acceleration -= pull;
+
+	return (difference >= -512);
+	}
+
+
+// Returns true when the car has swung in over the road, where it is let go
+static bool SwingCar (long change)
+	{
+	const long limit = swing_from_left ? -16 : 16;
+	const long x_offset_from_road_centre = players_road_x_position - ROAD_WIDTH/2;
+
+	if (swing_from_left) change = -change;
+
+	if ((swing_magnitude >> 8) != limit)
+		swing_magnitude += change * REDUCTION;
+
+	// the car's weight swings it to where this angle is zero
+	player_z_angle = (swing_magnitude - (x_offset_from_road_centre * 32)) & (MAX_ANGLE - 1);
+	overall_difference_below_road = 0;
+
+	return ((swing_magnitude >> 8) == limit);
+	}
+
+
 static void LiftCarOntoTrack (void)
 	{
-	return;
+	if (chains_countdown == 0)
+		{
+		// the empty chains go up out of the picture
+		if (chains_y > 96)
+			{
+			chains_y -= chains_y_speed;
+			chains_y_speed += 8;
+			}
+		return;
+		}
+
+	if (chains_countdown >= 230)
+		{
+		swing_magnitude = swing_from_left ? (-44 * 256) : (44 * 256);
+		--chains_countdown;
+		}
+	else if (chains_countdown == 229)
+		{
+		SwingCar(0);
+		if (RaiseCarOffGround(3))
+			--chains_countdown;
+		}
+	else if (chains_countdown == 228)
+		{
+		RaiseCarOffGround(4);
+		if (SwingCar(-1))
+			chains_countdown = 160 + (rand() & 0x1f);
+		}
+	else
+		{
+		// just above the road
+		SwingCar(0);
+		RaiseCarOffGround(2);
+		if (chains_countdown > 1)
+			--chains_countdown;
+
+		if (drop_start_done ? boost_pressed : (chains_countdown < 128))
+			{
+			chains_countdown = 0;
+			on_chains = FALSE;
+			off_map_status = 0;
+			drop_start_done = TRUE;
+			}
+		}
+	}
+
+
+// For drawing: how far down the Amiga's 320x200 picture the chains reach, 0 if there are none
+long CraneChainsBottom (void)
+	{
+	return (chains_y > 96) ? (chains_y - 32) : 0;
+	}
+
+
+// For the text: 0 nothing, 1 the crane is about to let go at the start, 2 when boost is pressed
+long CranePrompt (void)
+	{
+	if ((chains_countdown == 0) || (chains_countdown >= 228))
+		return 0;
+	return drop_start_done ? 2 : 1;
 	}
 
 
@@ -2624,7 +2812,7 @@ static void CalculateSteering (void)
 	pos_difference_angle = abs(y_angle_difference);
 
 	// Save a scaled positive difference angle ranging from 0 to $7fff
-	if (pos_difference_angle < 0x800)
+	if (pos_difference_angle < WHEEL_SPEED_LOW_THRESHOLD)
 		scaled_pos_difference_angle = pos_difference_angle << 4;
 	else
 		scaled_pos_difference_angle = 0x7fff;	// set to maximum
@@ -2981,17 +3169,17 @@ static void CalculateWorldAcceleration (void)
 	// this function basically does the same as WorldOffset,
 	// then removes the precision from the resulting values
 
-	total_world_x_acceleration =  ((player_x_acceleration * (long)trig_coeffs[X_X_COMP]) >> LOG_PRECISION);
-	total_world_x_acceleration += ((player_y_acceleration * (long)trig_coeffs[Y_X_COMP]) >> LOG_PRECISION);
-	total_world_x_acceleration += ((player_z_acceleration * (long)trig_coeffs[Z_X_COMP]) >> LOG_PRECISION);
+	total_world_x_acceleration =  ((player_x_acceleration * static_cast<long>(trig_coeffs[X_X_COMP])) >> LOG_PRECISION);
+	total_world_x_acceleration += ((player_y_acceleration * static_cast<long>(trig_coeffs[Y_X_COMP])) >> LOG_PRECISION);
+	total_world_x_acceleration += ((player_z_acceleration * static_cast<long>(trig_coeffs[Z_X_COMP])) >> LOG_PRECISION);
 
-	total_world_y_acceleration =  ((player_x_acceleration * (long)trig_coeffs[X_Y_COMP]) >> LOG_PRECISION);
-	total_world_y_acceleration += ((player_y_acceleration * (long)trig_coeffs[Y_Y_COMP]) >> LOG_PRECISION);
-	total_world_y_acceleration += ((player_z_acceleration * (long)trig_coeffs[Z_Y_COMP]) >> LOG_PRECISION);
+	total_world_y_acceleration =  ((player_x_acceleration * static_cast<long>(trig_coeffs[X_Y_COMP])) >> LOG_PRECISION);
+	total_world_y_acceleration += ((player_y_acceleration * static_cast<long>(trig_coeffs[Y_Y_COMP])) >> LOG_PRECISION);
+	total_world_y_acceleration += ((player_z_acceleration * static_cast<long>(trig_coeffs[Z_Y_COMP])) >> LOG_PRECISION);
 
-	total_world_z_acceleration =  ((player_x_acceleration * (long)trig_coeffs[X_Z_COMP]) >> LOG_PRECISION);
-	total_world_z_acceleration += ((player_y_acceleration * (long)trig_coeffs[Y_Z_COMP]) >> LOG_PRECISION);
-	total_world_z_acceleration += ((player_z_acceleration * (long)trig_coeffs[Z_Z_COMP]) >> LOG_PRECISION);
+	total_world_z_acceleration =  ((player_x_acceleration * static_cast<long>(trig_coeffs[X_Z_COMP])) >> LOG_PRECISION);
+	total_world_z_acceleration += ((player_y_acceleration * static_cast<long>(trig_coeffs[Y_Z_COMP])) >> LOG_PRECISION);
+	total_world_z_acceleration += ((player_z_acceleration * static_cast<long>(trig_coeffs[Z_Z_COMP])) >> LOG_PRECISION);
 	return;
 	}
 
@@ -3160,16 +3348,16 @@ static void CalculateFinalRotationSpeed (void)
 	// PC StuntCarRacer Z rotation (i.e. RotX = Xcosz - Ysinz, RotY = Xsinz + Ycosz)
 	// and so does X rotation
 
-	player_final_x_rotation_speed =  ((player_x_rotation_speed * (long)cos_z) >> LOG_PRECISION);
-	player_final_x_rotation_speed += ((player_y_rotation_speed * (long)-sin_z) >> LOG_PRECISION);
+	player_final_x_rotation_speed =  ((player_x_rotation_speed * static_cast<long>(cos_z)) >> LOG_PRECISION);
+	player_final_x_rotation_speed += ((player_y_rotation_speed * static_cast<long>(-sin_z)) >> LOG_PRECISION);
 
-	player_final_y_rotation_speed =  ((player_x_rotation_speed * (long)sin_z) >> LOG_PRECISION);
-	player_final_y_rotation_speed += ((player_y_rotation_speed * (long)cos_z) >> LOG_PRECISION);
+	player_final_y_rotation_speed =  ((player_x_rotation_speed * static_cast<long>(sin_z)) >> LOG_PRECISION);
+	player_final_y_rotation_speed += ((player_y_rotation_speed * static_cast<long>(cos_z)) >> LOG_PRECISION);
 
 	// Calculate final Z rotation speed by rotating Y rotation speed about
 	// the X axis and adding it onto the Z rotation speed.
 	player_final_z_rotation_speed =  player_z_rotation_speed;
-	player_final_z_rotation_speed += ((player_final_y_rotation_speed * (long)sin_x) >> LOG_PRECISION);
+	player_final_z_rotation_speed += ((player_final_y_rotation_speed * static_cast<long>(sin_x)) >> LOG_PRECISION);
 	return;
 	}
 
@@ -3455,8 +3643,8 @@ static void CalcCurveMeasurements (long piece,
 
 		zc = zf;
 
-		o = (double)(z - zc);
-		a = (double)(x - xc);
+		o = static_cast<double>(z - zc);
+		a = static_cast<double>(x - xc);
 		}
 	else if (zo != zf)
 		{
@@ -3468,8 +3656,8 @@ static void CalcCurveMeasurements (long piece,
 		else
 			zc = zf - radius;
 
-		o = (double)(x - xc);
-		a = (double)(z - zc);
+		o = static_cast<double>(x - xc);
+		a = static_cast<double>(z - zc);
 		}
 	else
 		{
@@ -3481,17 +3669,17 @@ static void CalcCurveMeasurements (long piece,
 
 	// use inverse tan to calculate basic angle in radians
 	if (a == 0)		// prevent division by zero
-		radians = (double)PI / (double)2;	// 90 degrees
+		radians = static_cast<double>(PI) / static_cast<double>(2);	// 90 degrees
 	else
 		radians = atan(o/a);	// inverse tan
 
 	// convert radians to internal angle (also round up)
-	angle = ((radians * (double)MAX_ANGLE) / ((double)2 * (double)PI));
+	angle = ((radians * static_cast<double>(MAX_ANGLE)) / (static_cast<double>(2) * static_cast<double>(PI)));
 	// convert to absolute and round up as follows (because abs() isn't for doubles)
 	if (angle > 0)
-		*y_angle_out = (long)(angle + (double)0.5);
+		*y_angle_out = static_cast<long>(angle + static_cast<double>(0.5));
 	else
-		*y_angle_out = (long)((double)0.5 - angle);
+		*y_angle_out = static_cast<long>(static_cast<double>(0.5) - angle);
 
 
 	// output radius
@@ -3525,8 +3713,8 @@ long AmigaVolumeToDirectX (long amiga_volume)
 
 		for ( i = 1; i < (MAX_AMIGA_VOLUME+1); i++ )
 			{
-			db = (double)20 * log10((double)i/(double)MAX_AMIGA_VOLUME);
-			directx_volume[i] = (long)(db * (double)DIRECTX_VOLUME_FACTOR);
+			db = static_cast<double>(20) * log10(static_cast<double>(i)/static_cast<double>(MAX_AMIGA_VOLUME));
+			directx_volume[i] = static_cast<long>(db * static_cast<double>(DIRECTX_VOLUME_FACTOR));
 			}
 
 		first_time = FALSE;
@@ -3547,6 +3735,68 @@ long AmigaVolumeToDirectX (long amiga_volume)
 
 
 /*	======================================================================================= */
+/*	Function:		PlayerInGap																*/
+/*																							*/
+/*	Description:	TRUE if the player is in the gap of a jump: on the low, flat road		*/
+/*					between two walls, or against one of the walls							*/
+/*	======================================================================================= */
+
+#define	GAP_WALL_HEIGHT	1500	// the steepest road that can be driven rises by 1216 in a segment
+
+// height that the road rises by (or falls, if negative) along a segment
+static long SegmentRise (long piece, long segment)
+	{
+	const COORD_3D *c = &Track[piece].coords[segment*4];
+
+	return (c[4].y - c[0].y);
+	}
+
+static bool PlayerInGap (void)
+	{
+	long direction, piece, segment, rise, n;
+
+	// the segment can be from the previous piece, just after the piece has changed
+	if ((player_current_piece >= NumTrackPieces) ||
+		(player_current_segment >= Track[player_current_piece].numSegments))
+		return FALSE;
+
+	// look back for the wall down into the gap, then forward for the wall up out of it
+	for (direction = -1; direction <= 1; direction += 2)
+		{
+		piece = player_current_piece;
+		segment = player_current_segment;
+
+		for (n = 0; ; n++)
+			{
+			rise = SegmentRise(piece, segment) * direction;
+			if (rise > GAP_WALL_HEIGHT)
+				break;		// found this wall
+
+			// the road between must be flat, except for the other wall if the player is against it
+			if ((rise != 0) && ((n != 0) || (rise > -GAP_WALL_HEIGHT)))
+				return FALSE;
+
+			if (n >= NumTrackSegments)
+				return FALSE;
+
+			segment += direction;
+			if (segment < 0)
+				{
+				piece--; if (piece < 0) piece = (NumTrackPieces - 1);
+				segment = Track[piece].numSegments - 1;
+				}
+			else if (segment >= Track[piece].numSegments)
+				{
+				piece++; if (piece > (NumTrackPieces - 1)) piece = 0;
+				segment = 0;
+				}
+			}
+		}
+
+	return TRUE;
+	}
+
+/*	======================================================================================= */
 /*	Function:		PositionCarAbovePiece													*/
 /*																							*/
 /*	Description:	Position car above middle of piece, facing correct direction			*/
@@ -3564,6 +3814,88 @@ set.players.restart.position
 */
 
 extern unsigned char sections_car_can_be_put_on[];
+
+// Pieces where the car can't be put back, because it couldn't get over the next jump from there:
+// those on the way up to a jump and those in its gap. The car goes back to the restart piece instead.
+// (Amiga StuntCarRacer also rejected Track specific pieces, DAT.1c8e8, at the end of each track's data.
+// They keep the car out of the gaps, but not from being put down right before a jump. These go back
+// further. They were found by starting from every piece near every jump, standard and super league.)
+//
+// Some jumps can rarely be made from a standing start, and none are certain without boost, so a car
+// that fails at the same jump twice is put down beyond it. Otherwise it could be there for ever.
+typedef struct
+	{
+	long	track;
+	long	league;			// STANDARD, SUPER or BOTH
+	long	first, last;	// pieces to reject (first is greater than last if they cross piece 0)
+	long	restart;		// piece to use instead
+	long	beyond;			// piece to use after failing twice
+	} RESTART_PIECES;
+
+enum {STANDARD, SUPER, BOTH};
+
+static const RESTART_PIECES restart_pieces[] =
+	{
+	{LITTLE_RAMP,		BOTH,		43,	0,	39,	3},
+	{LITTLE_RAMP,		BOTH,		31,	34,	28,	36},
+	{STEPPING_STONES,	BOTH,		1,	4,	0,	7},
+	{STEPPING_STONES,	BOTH,		10,	22,	8,	24},
+	{STEPPING_STONES,	BOTH,		45,	46,	44,	49},
+	{HUMP_BACK,			BOTH,		37,	37,	34,	40},
+	{BIG_RAMP,			BOTH,		11,	17,	10,	18},
+	{BIG_RAMP,			STANDARD,	18,	22,	10,	24},
+	{BIG_RAMP,			SUPER,		19,	22,	18,	24},
+	{BIG_RAMP,			BOTH,		25,	35,	24,	38},
+	{SKI_JUMP,			BOTH,		3,	3,	2,	6},
+	{SKI_JUMP,			BOTH,		31,	31,	30,	34},
+	{DRAW_BRIDGE,		BOTH,		0,	4,	77,	6},
+	{DRAW_BRIDGE,		BOTH,		9,	13,	8,	16},
+	{DRAW_BRIDGE,		BOTH,		37,	38,	36,	41},
+	{DRAW_BRIDGE,		BOTH,		50,	53,	49,	57},
+	{HIGH_JUMP,			BOTH,		35,	45,	34,	47},
+	};
+
+#define	NUM_RESTART_PIECES	(sizeof(restart_pieces) / sizeof(restart_pieces[0]))
+
+static long jump_failures[NUM_RESTART_PIECES];
+
+static bool carOnFirstHalfOfLap[NUM_CARS] = {false, false};	// see UpdateLapData
+
+static void ResetJumpFailures (void)
+	{
+	for (size_t i = 0; i < NUM_RESTART_PIECES; i++)
+		jump_failures[i] = 0;
+	}
+
+static long ChooseRestartPiece (long piece)
+	{
+	for (size_t i = 0; i < NUM_RESTART_PIECES; i++)
+		{
+		const RESTART_PIECES *r = &restart_pieces[i];
+
+		if ((TrackID != r->track) ||
+			((r->league != BOTH) && (r->league != (bSuperLeague ? SUPER : STANDARD))))
+			continue;
+
+		if ((r->first <= r->last) ? ((piece < r->first) || (piece > r->last))
+								  : ((piece < r->first) && (piece > r->last)))
+			continue;
+
+		if (++jump_failures[i] < 2)
+			return r->restart;
+
+		// the lap won't count unless the car has been to the half way piece, so don't miss that out
+		jump_failures[i] = 0;
+		for (piece = r->first; piece != r->beyond; piece = (piece + 1) % NumTrackPieces)
+			{
+			if (piece == HalfALapPiece)
+				carOnFirstHalfOfLap[PLAYER] = false;
+			}
+		return r->beyond;
+		}
+
+	return piece;
+	}
 
 
 static void PositionCarAbovePiece (long piece)
@@ -3584,8 +3916,6 @@ static void PositionCarAbovePiece (long piece)
 			break;
 	}
 
-	// Should also reject Track specific pieces (DAT.1c8e8)
-
 
 	// calculate x/z position of piece's front left corner, within world
 	piece_x = Track[piece].x << LOG_CUBE_SIZE;
@@ -3605,8 +3935,7 @@ static void PositionCarAbovePiece (long piece)
 	// convert the result to PC StuntCarRacer magnitude
 	height = ((height / PC_FACTOR) >> (LOG_PRECISION-3));
 
-	height = (height + 0xc00) * 256;
-	player_y = height;
+	player_y = (height + 0xc00) * 256;
 #if defined(DEBUG) || defined(_DEBUG)
 	fprintf(out, "PositionCarAbovePiece player_y 0x%x\n", player_y);
 #endif
@@ -3638,11 +3967,20 @@ static void PositionCarAbovePiece (long piece)
 	 * Shift player in x direction by 160.
 	 *
 	 * This is actually x = 160, z = 0 being rotated about the y axis and then added to the player x and z.
+	 *
+	 * With the crane it's as far as in Amiga StuntCarRacer, beside the road, and can be on the left.
 	 */
+	long shift = 160;
+	if (bCrane)
+		shift = swing_from_left ? -640 : 640;
+
 	short sin_y, cos_y;
 	GetSinCos(player_y_angle, &sin_y, &cos_y);
-	player_x += (160 * (long)cos_y);
-	player_z -= (160 * (long)sin_y);
+	player_x += (shift * static_cast<long>(cos_y));
+	player_z -= (shift * static_cast<long>(sin_y));
+
+	if (bCrane)
+		HangCarFromCrane(height);
 }
 
 
@@ -3801,8 +4139,8 @@ fwe3	move.w	sprite.DMA.value,dmacon+custom
 */
 // wheel update
 
-leftwheel_angle = (leftwheel_angle+front_left_wheel_speed)&0xfffff;
-rightwheel_angle = (leftwheel_angle+front_right_wheel_speed)&0xfffff;
+leftwheel_angle = (leftwheel_angle+front_left_wheel_speed)&WHEEL_ANGLE_MASK;
+rightwheel_angle = (leftwheel_angle+front_right_wheel_speed)&WHEEL_ANGLE_MASK;
 
 int period, index;
 DWORD freq;
@@ -4071,6 +4409,43 @@ on_an_edge:
 }
 
 /*	======================================================================================= */
+/*	Function:		UpdateCrack																*/
+/*																							*/
+/*	Description:	Make the crack in the roll cage as long as the damage (Amiga			*/
+/*					StuntCarRacer's damage.line). It crosses a hole at once, which adds		*/
+/*					to the damage. When it reaches the end the car is wrecked				*/
+/*	======================================================================================= */
+
+#define	CRACK_THAT_WRECKS_CAR	(240)
+
+static void UpdateCrack (long crack)
+{
+	while (crack < new_damage)
+	{
+		++crack;
+		if (crack >= CRACK_THAT_WRECKS_CAR)
+		{
+			// The engine stops driving the car, and it scrapes along the road
+			if (!raceFinished)
+			{
+				carWrecked = true;
+				wreck_wheel_height_reduction = 0x200;
+			}
+			return;
+		}
+
+		// The holes begin 8 along and are 24 apart, and the last place has the first hole.
+		// The graphic is 12 wide, and has a hole 10 wide in it
+		long place = (crack - 8) / 24, offset = (crack - 8) % 24;
+		if ((crack > 8) && (offset >= 1) && (offset <= 10) && (place >= MAX_HOLES - nholes))
+		{
+			++new_damage;
+			front_left_damage = front_right_damage = rear_damage = new_damage;
+		}
+	}
+}
+
+/*	======================================================================================= */
 /*	Function:		UpdateDamage															*/
 /*																							*/
 /*	Description:				*/
@@ -4080,9 +4455,11 @@ void UpdateDamage (void)
 {
 	if (damaged)
 	{
+		long crack = new_damage;
 		long d = (front_left_damage + front_right_damage) / 2;	// average front damage
 		new_damage = (d + rear_damage) / 2;					// total average damage
 		// value new_damage must be used to draw damage line
+		if (bWreckEndsRace) UpdateCrack(crack);
 	}
 
 	if (smashed_countdown)
@@ -4104,7 +4481,7 @@ void UpdateDamage (void)
 
 	if (damage_value < 0x1400) goto PlayCreakSound;
 
-	// if (damage.hole.position == 0) goto PlayCreakSound;
+	if (nholes >= MAX_HOLES) goto PlayCreakSound;
 	//--damage.hole.position
 	// copy 'damage hole smashed' graphic to damage.hole.position
 	nholes++;
@@ -4138,9 +4515,7 @@ PlayCreakSound:
 
 extern long opponents_current_piece;	// use as opponents_road_section
 
-bool raceFinished, raceWon;
 long lapNumber[NUM_CARS];
-static bool carOnFirstHalfOfLap[NUM_CARS] = {false, false};
 
 void ResetLapData (long car)
 {
@@ -4171,6 +4546,12 @@ void UpdateLapData (void)
 
 //	VALUE2 = lapNumber[OPPONENT];
 //	VALUE3 = carOnFirstHalfOfLap[PLAYER] ? 1 : 0;
+
+	if (carWrecked && !raceFinished)
+	{
+		raceFinished = true;
+		raceWon = false;
+	}
 
 	for (car = OPPONENT; car < NUM_CARS; car++)
 	{
@@ -4234,7 +4615,7 @@ static void PlayBack (DWORD *input)
 	{
 	if (RecordingIndex < EndOfRecording)
 		{
-		*input = (DWORD)RecordingBuffer[RecordingIndex].input;
+		*input = static_cast<DWORD>(RecordingBuffer[RecordingIndex].input);
 		++RecordingIndex;
 		}
 	else
@@ -4379,7 +4760,7 @@ size_t i;
 
 	s = ((b[0] & 0xff) << 8) | (b[1] & 0xff);
 
-	*value_out = (long)s;
+	*value_out = static_cast<long>(s);
 	return(TRUE);
 }
 
