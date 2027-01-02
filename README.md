@@ -4,7 +4,7 @@ Holding repo for meta information and assets needed to build/update ports in Por
 <!-- PORT-STATUS-START -->
 ## Port Status
 
-_Last checked: 2027-01-01_
+_Last checked: 2027-01-02_
 
 | Title | Port | Status | Version | Date Updated | PM Date Updated |
 |-------|------|--------|---------|--------------|-----------------|
@@ -12,16 +12,16 @@ _Last checked: 2027-01-01_
 | Defendguin | defendguin | 🟢 OK | commit:556ad68 | 2026-10-16 | 2026-02-14 |
 | -- | edgar | 🟢 OK | 1.38 | 2026-03-27 | -- |
 | Epiphany | epiphany | 🔴 ERROR | commit:316b357 | 2026-10-16 | 2026-12-12 |
-| Harmonist | harmonist | 🟢 OK | v1.0.3 | 2026-12-31 | 2026-01-07 |
+| Harmonist | harmonist | 🔵 UPDATE | v1.0.3 | 2027-01-02 | 2026-01-07 |
 | Manic Miner | manicminer | 🟢 OK | 1.1.1 | 2026-03-01 | 2025-11-04 |
-| Shamogu | shamogu | 🟢 OK | v1.6.0 | 2026-12-31 | 2026-08-21 |
+| Shamogu | shamogu | 🔵 UPDATE | v1.6.0 | 2027-01-02 | 2026-08-21 |
 | Space Invaders Part 2 | sip2 | 🟢 OK | commit:8ce398a | 2026-10-16 | 2026-03-17 |
 | Ship of Harkinian | soh | 🟢 OK | 9.3.3 | 2026-12-20 | 2026-11-30 |
 | Ship of Harkinian 2 | soh2 | 🔴 ERROR | 5.0.1 | 2026-08-26 | 2026-11-30 |
 | SpaghettiKart | spaghettikart | 🟢 OK | 1.0.0 | 2026-03-14 | 2026-11-30 |
 | Stunt Car Racer | stuntcarracer | 🟢 OK | v0.0.4 | 2026-12-20 | 2026-01-25 |
 
-_Checked: 12 &nbsp; OK: 10 &nbsp; Updates: 0 &nbsp; Errors: 2 &nbsp; Skipped: 0_
+_Checked: 12 &nbsp; OK: 8 &nbsp; Updates: 2 &nbsp; Errors: 2 &nbsp; Skipped: 0_
 <!-- PORT-STATUS-END -->
 
 ## A slightly different approach

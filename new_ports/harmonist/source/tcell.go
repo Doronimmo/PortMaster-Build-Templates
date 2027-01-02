@@ -1,4 +1,4 @@
-//go:build !sdl && !sdl2 && !sdl3 && !js
+//go:build !sdl && !js
 
 package main
 

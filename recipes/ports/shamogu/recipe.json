@@ -3,10 +3,10 @@
   "name": "shamogu.zip",
   "port_json": "new_ports/shamogu/shamogu/shamogu/port.json",
   "source": {
-    "date_updated": "2026-12-31",
+    "date_updated": "2027-01-02",
     "port_exe": "shamogu",
     "port_build": "go build -tags sdl",
-    "port_checksum": "c990cad23e363941bc51b5f3e99da7da6d02ed6735e1598a5f61649c4c7bcb40",
+    "port_checksum": "906c06bc7f57779c41cbb3fa5f7cb6ac1751f23b38fafbfe6ed529a710ba5789",
     "port_url": "https://codeberg.org/anaseto/shamogu/archive/master.zip",
     "port_version": "v1.6.0"
   }
